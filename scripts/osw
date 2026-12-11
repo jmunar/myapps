@@ -1,0 +1,909 @@
+#!/usr/bin/env python3
+"""osw — one-command OpenShell workspaces for a git repo.
+
+Repo-agnostic: all repo-specific configuration lives in `openshell.yaml` at the
+repository root. The launcher only knows the OpenShell CLI and git.
+
+Usage:
+    osw up [branch]        Create/attach the sandbox for <branch> and run the agent
+    osw down [branch]      Verify work is pushed, then delete the sandbox
+    osw export [branch]    Download a patch + bundle from the sandbox
+    osw shell [branch]     Extra shell inside the sandbox
+    osw check [branch]     Run `make check` inside the sandbox
+    osw logs [branch]      Follow sandbox logs
+    osw policy [branch]    Print the effective policy (--generated for ours)
+    osw ls                 List this repo's sandboxes
+    osw doctor             Validate the CLI, image, gateway, providers and policy
+
+Global flags: --dry-run, --openshell PATH
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+MANIFEST_NAME = "openshell.yaml"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "osw"
+
+DRY = False
+OPENSHELL = os.environ.get("OSW_OPENSHELL", "openshell")
+
+
+# --------------------------------------------------------------------------- #
+# process helpers
+# --------------------------------------------------------------------------- #
+
+
+def say(msg: str) -> None:
+    print(msg)
+
+
+def warn(msg: str) -> None:
+    print(f"osw: warning: {msg}", file=sys.stderr)
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":
+    print(f"osw: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(
+    argv: list[object],
+    *,
+    check: bool = True,
+    capture: bool = False,
+    timeout: int | None = None,
+) -> subprocess.CompletedProcess:
+    argv = [str(a) for a in argv]
+    # Dry-run fakes mutations, but still executes read-only captures so the
+    # plan can be built from real git/gateway state.
+    if DRY and not capture:
+        print("+ " + " ".join(shlex.quote(a) for a in argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    if DRY:
+        print("# " + " ".join(shlex.quote(a) for a in argv))
+    try:
+        p = subprocess.run(argv, text=True, capture_output=capture, timeout=timeout)
+    except FileNotFoundError:
+        die(f"command not found: {argv[0]}")
+    except subprocess.TimeoutExpired:
+        die(f"timed out after {timeout}s: {' '.join(argv)}")
+    if check and p.returncode != 0:
+        detail = ""
+        if capture:
+            detail = (p.stderr or p.stdout or "").strip()
+        die(
+            f"command failed ({p.returncode}): {' '.join(argv)}"
+            + (f"\n{detail}" if detail else "")
+        )
+    return p
+
+
+def osw(*args: object, **kw) -> subprocess.CompletedProcess:
+    return run([OPENSHELL, *args], **kw)
+
+
+def git(root: Path, *args: object, **kw) -> subprocess.CompletedProcess:
+    return run(["git", "-C", root, *args], **kw)
+
+
+def exec_in(
+    name: str,
+    cmd: list[object],
+    *,
+    workdir: str | None = None,
+    tty: bool = False,
+    no_login: bool = True,
+    check: bool = True,
+    capture: bool = False,
+) -> subprocess.CompletedProcess:
+    argv: list[object] = ["sandbox", "exec", "-n", name]
+    if tty:
+        argv.append("--tty")
+    if no_login:
+        argv.append("--no-login-shell")
+    if workdir:
+        argv += ["--workdir", workdir]
+    argv += ["--", *cmd]
+    return osw(*argv, check=check, capture=capture)
+
+
+# --------------------------------------------------------------------------- #
+# manifest + context
+# --------------------------------------------------------------------------- #
+
+
+def repo_root() -> Path:
+    p = run(["git", "rev-parse", "--show-toplevel"], capture=True, check=False)
+    if p.returncode != 0:
+        die("not inside a git repository")
+    return Path(p.stdout.strip())
+
+
+def load_manifest(root: Path) -> dict:
+    path = root / MANIFEST_NAME
+    if not path.exists():
+        die(f"{MANIFEST_NAME} not found at {root}")
+    data = yaml.safe_load(path.read_text())
+    if not isinstance(data, dict):
+        die(f"{MANIFEST_NAME} must be a YAML mapping")
+    if data.get("schema") != 1:
+        die(f"{MANIFEST_NAME}: schema must be 1")
+    if not isinstance(data.get("policy"), dict):
+        die(f"{MANIFEST_NAME}: a policy mapping is required")
+    return data
+
+
+def slugify(value: str, limit: int = 40) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return (s[:limit].rstrip("-") or "session")
+
+
+def parse_remote(url: str) -> tuple[str, str]:
+    m = re.search(r"github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?$", url.strip())
+    if not m:
+        die(
+            "origin is not a GitHub remote; this manifest's network policy is "
+            "GitHub-specific. Add your host to openshell.yaml first."
+        )
+    return m.group(1), re.sub(r"\.git$", "", m.group(2))
+
+
+def https_remote(url: str) -> str:
+    if url.startswith("http://") or url.startswith("https://"):
+        return url
+    m = re.match(r"^(?:ssh://)?[^@]+@([^:/]+)[:/](.+)$", url.strip())
+    if m:
+        return f"https://{m.group(1)}/{m.group(2)}"
+    return url
+
+
+VAR = re.compile(r"\$\{([A-Za-z0-9_.:-]+)\}")
+
+
+def subst(value, ctx: dict):
+    if isinstance(value, dict):
+        return {k: subst(v, ctx) for k, v in value.items()}
+    if isinstance(value, list):
+        return [subst(v, ctx) for v in value]
+    if not isinstance(value, str):
+        return value
+
+    def repl(m: re.Match) -> str:
+        key = m.group(1)
+        if key.startswith("env."):
+            name = key[4:]
+            if name not in os.environ:
+                die(f"${key} is referenced in {MANIFEST_NAME} but not set")
+            return os.environ[name]
+        if key not in ctx:
+            die(f"unknown placeholder ${{{key}}} in {MANIFEST_NAME}")
+        return str(ctx[key])
+
+    return VAR.sub(repl, value)
+
+
+def current_branch(root: Path) -> str:
+    p = git(root, "rev-parse", "--abbrev-ref", "HEAD", capture=True)
+    branch = p.stdout.strip()
+    if branch == "HEAD":
+        die("detached HEAD; pass a branch name explicitly")
+    return branch
+
+
+def build_ctx(root: Path, manifest: dict, branch: str) -> dict:
+    remote = git(root, "remote", "get-url", "origin", capture=True).stdout.strip()
+    owner, name = parse_remote(remote)
+    repo = str(manifest.get("repo") or root.name)
+    base = str(manifest.get("base_branch", "main"))
+    workspace = str(manifest.get("workspace", "/sandbox/repo"))
+    slug = slugify(branch)
+    # OpenShell sandbox names are capped at 19 characters. Keep the name
+    # readable and collision-resistant by hashing repo+branch, not branch alone.
+    name_slug = slugify(branch, 14)
+    digest = hashlib.sha1(f"{repo}:{branch}".encode()).hexdigest()[:4]
+    sandbox = f"{name_slug}-{digest}"
+
+    model = manifest.get("model") or {}
+    user_name = git(
+        root, "config", "user.name", check=False, capture=True
+    ).stdout.strip()
+    user_email = git(
+        root, "config", "user.email", check=False, capture=True
+    ).stdout.strip()
+
+    return {
+        "repo": repo,
+        "base": base,
+        "branch": branch,
+        "branch_slug": slug,
+        "branch_hash": digest,
+        "sandbox": sandbox,
+        "workspace": workspace,
+        "repo_owner": owner,
+        "repo_name": name,
+        "manifest_sha": hashlib.sha256(
+            (root / MANIFEST_NAME).read_bytes()
+        ).hexdigest()[:12],
+        "git_user_name": user_name or "OpenCode Agent",
+        "git_user_email": user_email or "agent@localhost",
+        "model_host": str(model.get("host", "openrouter.ai")),
+        "model_binary": str(model.get("binary", "/usr/bin/node")),
+    }
+
+
+def generate_policy(root: Path, manifest: dict, ctx: dict) -> Path:
+    policy = subst(manifest["policy"], ctx)
+    path = (
+        CACHE_DIR
+        / slugify(ctx["repo"], 40)
+        / ctx["sandbox"]
+        / "policy.yaml"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(policy, sort_keys=False))
+    lint_policy(path)
+    return path
+
+
+def lint_policy(path: Path) -> None:
+    p = osw("policy", "lint", path, check=False, capture=True)
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout or "").strip()
+        die(f"policy lint failed for {path}\n{detail}")
+
+
+def resolve_branch(root: Path, manifest: dict, arg: str | None, *, allow_base: bool = False) -> str:
+    branch = arg or current_branch(root)
+    base = str(manifest.get("base_branch", "main"))
+    if branch == base and not allow_base:
+        die(
+            f"refusing to sandbox the base branch '{base}'; "
+            "pass a feature branch name or create one first"
+        )
+    return branch
+
+
+# --------------------------------------------------------------------------- #
+# OpenShell helpers
+# --------------------------------------------------------------------------- #
+
+
+def get_sandbox(name: str) -> dict | None:
+    p = osw("sandbox", "get", name, "-o", "json", check=False, capture=True)
+    if p.returncode != 0:
+        return None
+    try:
+        data = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("sandbox"), dict):
+        data = data["sandbox"]
+    return data if isinstance(data, dict) else None
+
+
+def sandbox_annotation(sb: dict, key: str) -> str | None:
+    for holder in (sb, sb.get("metadata") or {}):
+        ann = holder.get("annotations") if isinstance(holder, dict) else None
+        if isinstance(ann, dict) and key in ann:
+            return str(ann[key])
+    return None
+
+
+def wait_ready(name: str, timeout: int = 300) -> None:
+    if DRY:
+        return
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        p = exec_in(name, ["true"], check=False, capture=True)
+        if p.returncode == 0:
+            return
+        time.sleep(2)
+    die(f"sandbox {name} did not become ready within {timeout}s")
+
+
+def start_if_needed(name: str) -> None:
+    p = exec_in(name, ["true"], check=False, capture=True)
+    if p.returncode == 0:
+        return
+    say(f"starting sandbox {name}...")
+    osw("sandbox", "start", name, check=False)
+    wait_ready(name)
+
+
+def ensure_openshell() -> None:
+    if DRY:
+        return
+    if shutil.which(OPENSHELL) is None and not Path(OPENSHELL).exists():
+        die(
+            "openshell CLI not found. Install it, or set OSW_OPENSHELL=/path/to/openshell"
+        )
+
+
+def ensure_image(root: Path, manifest: dict, *, rebuild: bool) -> str:
+    image = manifest.get("image") or {}
+    ref = str(image.get("ref") or die(f"{MANIFEST_NAME}: image.ref is required"))
+    if DRY:
+        return ref
+
+    p = run(["docker", "image", "inspect", ref], check=False, capture=True)
+    if p.returncode == 0 and not rebuild:
+        return ref
+
+    dockerfile = root / str(image.get("dockerfile", ".openshell/agent.Dockerfile"))
+    context = root / str(image.get("context", ".openshell"))
+    if not dockerfile.exists():
+        die(f"image Dockerfile not found: {dockerfile}")
+    if shutil.which("docker") is None:
+        die("docker is required to build the agent image")
+    say(f"building agent image {ref}...")
+    run(["docker", "build", "-t", ref, "-f", dockerfile, context])
+    return ref
+
+
+def pre_setup(name: str) -> None:
+    # A GitHub provider injects an opaque placeholder into GITHUB_TOKEN/GH_TOKEN.
+    # Let gh configure its own helper first, then install a fallback that works
+    # whichever of the two variables the provider profile sets.
+    p = exec_in(name, ["gh", "auth", "setup-git"], check=False, capture=not DRY)
+    if p.returncode != 0:
+        warn(
+            "`gh auth setup-git` failed; clones and pushes will only work if a "
+            "GitHub provider supplied a usable credential"
+        )
+    script = (
+        "git config --global credential.https://github.com.helper "
+        "'!f() { t=${GITHUB_TOKEN:-$GH_TOKEN}; "
+        'if [ -n "$t" ]; then echo username=x-access-token; echo password=$t; fi; }; f\''
+    )
+    exec_in(name, ["bash", "-c", script])
+
+
+def seed_repo(root: Path, ctx: dict, name: str) -> None:
+    workspace = ctx["workspace"]
+    branch = ctx["branch"]
+    base = ctx["base"]
+    remote = https_remote(
+        git(root, "remote", "get-url", "origin", capture=True).stdout.strip()
+    )
+
+    exists = (
+        git(
+            root,
+            "ls-remote",
+            "--exit-code",
+            "--heads",
+            "origin",
+            branch,
+            check=False,
+            capture=True,
+        ).returncode
+        == 0
+    )
+
+    if exists:
+        say(f"cloning {branch} from origin into {workspace}...")
+        exec_in(
+            name,
+            ["git", "clone", "--depth", "50", "--branch", branch, remote, workspace],
+            workdir="/sandbox",
+        )
+    else:
+        say(f"cloning {base} and creating local branch {branch}...")
+        exec_in(
+            name,
+            ["git", "clone", "--depth", "50", "--branch", base, remote, workspace],
+            workdir="/sandbox",
+        )
+        exec_in(name, ["git", "switch", "-c", branch], workdir=workspace)
+
+    # Make origin/<base> available so /finish-development can merge it.
+    if branch != base:
+        exec_in(
+            name,
+            ["git", "fetch", "--depth", "50", "origin", base],
+            workdir=workspace,
+        )
+
+
+def post_setup(manifest: dict, ctx: dict, name: str) -> None:
+    setup = (manifest.get("agent") or {}).get("setup") or []
+    for cmd in setup:
+        cmd = subst(cmd, ctx)
+        say(f"setup: {cmd}")
+        exec_in(name, ["bash", "-c", cmd], workdir=ctx["workspace"])
+
+
+def attach(manifest: dict, ctx: dict, name: str) -> int:
+    command = (manifest.get("agent") or {}).get("command") or ["opencode"]
+    if isinstance(command, str):
+        command = [command]
+    p = exec_in(
+        name,
+        list(command),
+        workdir=ctx["workspace"],
+        tty=True,
+        check=False,
+    )
+    say("")
+    say(f"sandbox {name} is still running.")
+    say(f"  reattach: osw up {ctx['branch']}")
+    say(f"  tear down: osw down {ctx['branch']}")
+    return p.returncode
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+
+
+def cmd_up(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    branch = resolve_branch(root, manifest, args.branch)
+    ctx = build_ctx(root, manifest, branch)
+    name = ctx["sandbox"]
+
+    ensure_openshell()
+    policy = generate_policy(root, manifest, ctx)
+    say(f"policy: {policy}")
+
+    existing = get_sandbox(name)
+    if existing and not args.recreate:
+        recorded = sandbox_annotation(existing, "manifest")
+        if recorded and recorded != ctx["manifest_sha"]:
+            warn(
+                "the sandbox was created from a different manifest; filesystem "
+                "and process changes need `osw up --recreate`"
+            )
+        start_if_needed(name)
+        if args.no_attach:
+            say(f"sandbox {name} is ready; attach with `osw up {ctx['branch']}`")
+            return 0
+        return attach(manifest, ctx, name)
+
+    if existing and args.recreate:
+        start_if_needed(name)
+        if not args.force:
+            assert_clean(name, ctx)
+        say(f"deleting sandbox {name}...")
+        osw("sandbox", "stop", name, check=False)
+        osw("sandbox", "delete", name, check=False)
+
+    image = ensure_image(root, manifest, rebuild=args.rebuild)
+    image_cfg = manifest.get("image") or {}
+    providers = manifest.get("providers") or []
+    env = subst((manifest.get("agent") or {}).get("env") or {}, ctx)
+    env_from = (manifest.get("agent") or {}).get("env_from") or []
+
+    if not DRY:
+        for key in env_from:
+            if key.split("=")[0] not in os.environ:
+                die(f"agent.env_from references {key}, which is not set on the host")
+
+    argv: list[object] = [
+        "sandbox",
+        "create",
+        "--name",
+        name,
+        "--from",
+        image,
+        "--policy",
+        policy,
+    ]
+    # CPU/memory are optional. Omitting them gives the sandbox the host's
+    # resources instead of a fixed cgroup quota.
+    for flag, key in (("--cpu", "cpu"), ("--memory", "memory")):
+        value = image_cfg.get(key)
+        if value:
+            argv += [flag, str(value)]
+    argv += [
+        "--label",
+        f"repo={ctx['repo']}",
+        "--label",
+        f"branch={ctx['branch_slug']}",
+        "--annotation",
+        f"branch={ctx['branch']}",
+        "--annotation",
+        f"base={ctx['base']}",
+        "--annotation",
+        f"manifest={ctx['manifest_sha']}",
+        "--no-auto-providers",
+        "--detach",
+    ]
+    for provider in providers:
+        argv += ["--provider", provider]
+    for port in (manifest.get("agent") or {}).get("forward") or []:
+        argv += ["--forward", str(port)]
+    for key, value in env.items():
+        argv += ["--env", f"{key}={value}"]
+    for key in env_from:
+        argv += ["--env-from", key]
+    argv += ["--", "sleep", "infinity"]
+
+    say(f"creating sandbox {name}...")
+    osw(*argv)
+    wait_ready(name)
+    pre_setup(name)
+    seed_repo(root, ctx, name)
+    post_setup(manifest, ctx, name)
+    if args.no_attach:
+        say(f"sandbox {name} is ready; attach with `osw up {ctx['branch']}`")
+        return 0
+    return attach(manifest, ctx, name)
+
+
+def assert_clean(name: str, ctx: dict) -> None:
+    if DRY:
+        return
+    status = exec_in(
+        name, ["git", "status", "--porcelain"], workdir=ctx["workspace"], capture=True
+    )
+    if status.stdout.strip():
+        die(
+            "the sandbox has uncommitted changes. Commit/push them, or run "
+            f"`osw export {ctx['branch']}` and then `osw down --force {ctx['branch']}`"
+        )
+    # Refresh remote-tracking refs so a push without -u still counts as pushed.
+    exec_in(name, ["git", "fetch", "--quiet", "origin"], workdir=ctx["workspace"], check=False, capture=True)
+    ahead = exec_in(
+        name,
+        ["git", "rev-list", "--count", "HEAD", "--not", "--remotes"],
+        workdir=ctx["workspace"],
+        capture=True,
+    )
+    try:
+        count = int(ahead.stdout.strip() or "0")
+    except ValueError:
+        count = 0
+    if count > 0:
+        die(
+            f"the sandbox has {count} unpushed commit(s). Push the branch, or run "
+            f"`osw export {ctx['branch']}` and then `osw down --force {ctx['branch']}`"
+        )
+
+
+def cmd_down(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    branch = resolve_branch(root, manifest, args.branch, allow_base=True)
+    ctx = build_ctx(root, manifest, branch)
+    name = ctx["sandbox"]
+
+    if get_sandbox(name) is None:
+        say(f"no sandbox named {name}")
+        return 0
+
+    if not args.force:
+        start_if_needed(name)
+        assert_clean(name, ctx)
+
+    say(f"deleting sandbox {name}...")
+    osw("sandbox", "stop", name, check=False)
+    p = osw("sandbox", "delete", name, check=False)
+    if p.returncode != 0:
+        warn(f"`openshell sandbox delete {name}` failed; check `osw ls`")
+
+    say(f"branch {branch} is unchanged; delete it only after the PR is merged.")
+    return 0
+
+
+def cmd_export(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    branch = resolve_branch(root, manifest, args.branch, allow_base=True)
+    ctx = build_ctx(root, manifest, branch)
+    name = ctx["sandbox"]
+
+    if get_sandbox(name) is None:
+        die(f"no sandbox named {name}")
+
+    start_if_needed(name)
+    script = (
+        "set -e; "
+        "rm -rf .osw-export; mkdir -p .osw-export; "
+        "git add -A -- . ':(exclude).osw-export'; "
+        "git diff --cached --binary > .osw-export/worktree.patch; "
+        "git bundle create .osw-export/repo.bundle --all >/dev/null"
+    )
+    exec_in(name, ["bash", "-c", script], workdir=ctx["workspace"])
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    local = Path.home() / "osw-exports" / f"{name}-{stamp}"
+    local.mkdir(parents=True, exist_ok=True)
+    osw(
+        "sandbox",
+        "download",
+        name,
+        f"{ctx['workspace']}/.osw-export",
+        local,
+    )
+    say(f"exported to {local}")
+    return 0
+
+
+def cmd_shell(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    branch = resolve_branch(root, manifest, args.branch, allow_base=True)
+    ctx = build_ctx(root, manifest, branch)
+    return exec_in(
+        ctx["sandbox"],
+        ["bash", "-l"],
+        workdir=ctx["workspace"],
+        tty=True,
+        check=False,
+    ).returncode
+
+
+def cmd_check(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    branch = resolve_branch(root, manifest, args.branch, allow_base=True)
+    ctx = build_ctx(root, manifest, branch)
+    return exec_in(
+        ctx["sandbox"],
+        ["make", "check"],
+        workdir=ctx["workspace"],
+        check=False,
+    ).returncode
+
+
+def cmd_logs(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    branch = resolve_branch(root, manifest, args.branch, allow_base=True)
+    ctx = build_ctx(root, manifest, branch)
+    argv: list[object] = ["logs", ctx["sandbox"], "--source", "sandbox"]
+    if args.tail:
+        argv.append("--tail")
+    if args.since:
+        argv += ["--since", args.since]
+    return osw(*argv, check=False).returncode
+
+
+def cmd_policy(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    branch = resolve_branch(root, manifest, args.branch, allow_base=True)
+    ctx = build_ctx(root, manifest, branch)
+
+    if args.generated:
+        path = generate_policy(root, manifest, ctx)
+        print(path)
+        return 0
+    if args.lint:
+        path = generate_policy(root, manifest, ctx)
+        say(f"policy lint passed: {path}")
+        return 0
+
+    return osw(
+        "policy", "get", ctx["sandbox"], "--full", check=False
+    ).returncode
+
+
+def cmd_ls(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    ctx = build_ctx(root, manifest, current_branch_or_base(root, manifest))
+    return osw(
+        "sandbox",
+        "list",
+        "--selector",
+        f"repo={ctx['repo']}",
+        check=False,
+    ).returncode
+
+
+def current_branch_or_base(root: Path, manifest: dict) -> str:
+    try:
+        return current_branch(root)
+    except SystemExit:
+        return str(manifest.get("base_branch", "main"))
+
+
+def version_tuple(text: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def cmd_doctor(args) -> int:
+    root = repo_root()
+    manifest = load_manifest(root)
+    ctx = build_ctx(root, manifest, current_branch_or_base(root, manifest))
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    say("OpenShell")
+    if shutil.which(OPENSHELL) is None and not Path(OPENSHELL).exists():
+        problems.append(f"CLI not found ({OPENSHELL})")
+        version = None
+    else:
+        p = run([OPENSHELL, "--version"], check=False, capture=True)
+        version = version_tuple(p.stdout or p.stderr or "")
+        shown = ".".join(map(str, version)) if version else p.stdout.strip()
+        print(f"  cli: {OPENSHELL} {shown}")
+        minimum = version_tuple(
+            str((manifest.get("openshell") or {}).get("min_version", "0"))
+        )
+        if version and minimum and version < minimum:
+            problems.append(f"CLI {version} is older than required {minimum}")
+
+    say("Policy")
+    try:
+        path = generate_policy(root, manifest, ctx)
+        print(f"  ok: {path}")
+    except SystemExit as exc:
+        problems.append(f"policy invalid (exit {exc.code})")
+
+    say("Image")
+    image = manifest.get("image") or {}
+    ref = str(image.get("ref", ""))
+    if not ref:
+        problems.append("image.ref is missing")
+    elif shutil.which("docker") is None:
+        warnings.append("docker not found; cannot build/inspect the image")
+    else:
+        p = run(["docker", "image", "inspect", ref], check=False, capture=True)
+        print(f"  {ref}: {'present' if p.returncode == 0 else 'missing (osw up will build it)'}")
+
+    say("Gateway")
+    p = osw("status", "-o", "json", check=False, capture=True, timeout=20)
+    status = "unknown"
+    if p.returncode == 0:
+        try:
+            status = str((json.loads(p.stdout) or {}).get("status", "unknown"))
+        except (json.JSONDecodeError, AttributeError):
+            status = "unknown"
+    if p.returncode != 0 or status in ("not_configured", "disconnected", "unreachable"):
+        warnings.append(
+            "no reachable gateway; install/start OpenShell and run "
+            "`openshell gateway add ...` / `openshell gateway select ...`"
+        )
+        print(f"  {status}")
+    else:
+        print(f"  {status}")
+
+    say("Providers")
+    names = list(manifest.get("providers") or [])
+    if not names:
+        warnings.append(
+            "no providers attached: model and GitHub credentials will be missing "
+            "inside the sandbox (see docs/openshell.md)"
+        )
+        print("  none configured")
+    elif p.returncode != 0:
+        print("  skipped (gateway unreachable)")
+    else:
+        got = osw("provider", "list", "--names", check=False, capture=True)
+        available = set((got.stdout or "").split())
+        for name in names:
+            mark = "ok" if name in available else "MISSING"
+            print(f"  {name}: {mark}")
+            if name not in available:
+                warnings.append(f"provider {name} not found on the gateway")
+
+    say("Agent env")
+    env_from = (manifest.get("agent") or {}).get("env_from") or []
+    if not env_from:
+        print("  env_from: empty (preferred)")
+    for key in env_from:
+        name = key.split("=")[0]
+        present = name in os.environ
+        print(f"  {key}: {'set' if present else 'MISSING'}")
+        if not present:
+            warnings.append(f"agent.env_from needs {key} on the host")
+
+    say("")
+    for msg in warnings:
+        warn(msg)
+    for msg in problems:
+        say(f"osw: error: {msg}")
+    if problems:
+        return 1
+    say("doctor: ok" if not warnings else "doctor: ok with warnings")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+
+def main(argv: list[str] | None = None) -> int:
+    global DRY, OPENSHELL
+
+    parser = argparse.ArgumentParser(prog="osw", description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="print commands only")
+    parser.add_argument(
+        "--openshell",
+        default=os.environ.get("OSW_OPENSHELL", "openshell"),
+        help="path to the openshell CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("up", help="create/attach a sandbox and run the agent")
+    p.add_argument("branch", nargs="?")
+    p.add_argument("--recreate", action="store_true")
+    p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--no-attach", action="store_true", help="create/seed, then return")
+    p.add_argument("--force", action="store_true", help="with --recreate, skip checks")
+    p.set_defaults(func=cmd_up)
+
+    p = sub.add_parser("down", help="verify work is pushed, then delete the sandbox")
+    p.add_argument("branch", nargs="?")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_down)
+
+    p = sub.add_parser("export", help="download a patch and bundle from the sandbox")
+    p.add_argument("branch", nargs="?")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("shell", help="extra shell inside the sandbox")
+    p.add_argument("branch", nargs="?")
+    p.set_defaults(func=cmd_shell)
+
+    p = sub.add_parser("check", help="run `make check` inside the sandbox")
+    p.add_argument("branch", nargs="?")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("logs", help="show sandbox logs")
+    p.add_argument("branch", nargs="?")
+    p.add_argument("--tail", action="store_true")
+    p.add_argument("--since")
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("policy", help="inspect or lint the sandbox policy")
+    p.add_argument("branch", nargs="?")
+    p.add_argument("--generated", action="store_true", help="print the generated file")
+    p.add_argument("--lint", action="store_true", help="regenerate and lint")
+    p.set_defaults(func=cmd_policy)
+
+    p = sub.add_parser("ls", help="list this repo's sandboxes")
+    p.set_defaults(func=cmd_ls)
+
+    p = sub.add_parser("doctor", help="check CLI, image, gateway, providers and policy")
+    p.set_defaults(func=cmd_doctor)
+
+    args = parser.parse_args(normalize_argv(sys.argv[1:] if argv is None else argv))
+    DRY = args.dry_run
+    OPENSHELL = args.openshell
+    return args.func(args)
+
+
+def normalize_argv(argv: list[str]) -> list[str]:
+    """Allow --dry-run / --openshell before or after the subcommand."""
+    flags: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dry-run":
+            flags.append(arg)
+            i += 1
+        elif arg == "--openshell" and i + 1 < len(argv):
+            flags += [arg, argv[i + 1]]
+            i += 2
+        elif arg.startswith("--openshell="):
+            flags.append(arg)
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return flags + rest
+
+
+if __name__ == "__main__":
+    sys.exit(main())

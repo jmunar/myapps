@@ -1,0 +1,440 @@
+# OpenShell Sandboxed Development
+
+`osw` runs an OpenCode session for a branch inside an [OpenShell][os]
+sandbox. The agent gets a real git checkout, a Rust toolchain and the
+capabilities it needs; it does not get your home directory, `.env`, deploy
+config, SSH keys, or an open network.
+
+One command per branch:
+
+```bash
+osw up feat-add-category
+```
+
+Repo-specific configuration is one file, [`openshell.yaml`](../openshell.yaml).
+The launcher, `scripts/osw`, is repo-agnostic; install it once and use it from
+any repository that has a manifest.
+
+[os]: https://docs.nvidia.com/openshell/latest/
+
+## The model: the sandbox owns the checkout
+
+OpenShell sandboxes have their own rootfs. Host files are copied in through the
+gateway, not bind-mounted, so there is no live host worktree to keep in sync.
+`osw` therefore treats the sandbox as the session's working copy:
+
+- `up` clones the branch (or `main`, for a new branch) from `origin` **inside**
+  the sandbox, then runs `git switch -c`.
+- The agent commits, pushes and opens the PR from inside the sandbox, which is
+  what `/finish-development` already expects.
+- `down` refuses to delete a sandbox with uncommitted or unpushed work. Use
+  `osw export` as the escape hatch.
+
+`worktree.sh` stays as-is for host-only work. It is not used by `osw`, and the
+two should not be mixed for the same branch: there is only one writer.
+
+If you want an editor attached to the same checkout, use OpenShell's own
+editor support:
+
+```bash
+openshell sandbox connect <name> --editor vscode
+```
+
+## Prerequisites
+
+1. OpenShell installed with a local gateway. The Docker (or rootless Podman)
+   driver is the right fit: the VM driver's rootfs is memory-backed, which is a
+   poor match for Rust `target/` directories.
+2. Docker available to build the agent image.
+3. Provider instances for the model and GitHub. Providers keep the real
+   credential outside the sandbox; the agent sees an opaque placeholder.
+
+```bash
+openshell provider list-profiles
+openshell provider create --name my-github --type github --from-existing   # reads GITHUB_TOKEN
+openshell provider create --name my-model  --type <profile> --from-existing
+```
+
+Then edit `openshell.yaml`:
+
+```yaml
+providers: [my-github, my-model]
+model:
+  host: openrouter.ai        # must match your provider profile
+```
+
+Prefer providers. `agent.env_from` exists as a fallback for a quick trial, but
+anything passed that way is readable by the agent.
+
+## Install the launcher
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "$PWD/scripts/osw" ~/.local/bin/osw
+```
+
+`osw` needs Python 3 and PyYAML on the host. If you would rather not install it,
+`./scripts/osw` works from the repo.
+
+## Local gateway (container, no system install)
+
+The gateway can run as a loopback container instead of a system package. Note
+that **Docker sandboxes require launch-scoped gateway authentication**, so the
+plaintext plus `allow_unauthenticated_users` container recipe in the upstream
+docs is not enough: `sandbox create` fails with "docker sandboxes require
+launch-scoped gateway authentication". Use mTLS:
+
+```bash
+BASE=$HOME/.local/share/osw-gateway
+mkdir -p "$BASE/state" "$BASE/config"
+
+# The 0.1.12 supervisor image ships /openshell-supervisor (not /openshell-sandbox).
+docker create --name osw-tmp-supervisor quay.io/ai-openshell/supervisor:latest
+docker cp osw-tmp-supervisor:/openshell-supervisor "$BASE/openshell-supervisor"
+docker rm osw-tmp-supervisor
+
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$BASE/state:$BASE/state" -v "$BASE/config:$BASE/config" -e HOME="$BASE/state" \
+  quay.io/ai-openshell/gateway:latest \
+  generate-certs --output-dir "$BASE/state/tls" --server-san host.openshell.internal
+
+docker run -d --name openshell-gateway --restart unless-stopped \
+  --group-add "$(stat -c %g /var/run/docker.sock)" \
+  --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:8080:8080 \
+  -v "$BASE/state:$BASE/state" \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$BASE/openshell-supervisor:$BASE/openshell-supervisor:ro" \
+  -e HOME="$BASE/state" -e XDG_DATA_HOME="$BASE/state" -e XDG_CONFIG_HOME="$BASE/config" \
+  -e OPENSHELL_COMPUTE_DRIVER=docker \
+  -e OPENSHELL_GRPC_ENDPOINT=https://127.0.0.1:8080 \
+  -e OPENSHELL_DOCKER_SUPERVISOR_BIN="$BASE/openshell-supervisor" \
+  -e OPENSHELL_DB_URL="sqlite:$BASE/state/openshell.db" \
+  -e OPENSHELL_LOCAL_TLS_DIR="$BASE/state/tls" \
+  -e OPENSHELL_TLS_CERT="$BASE/state/tls/server/tls.crt" \
+  -e OPENSHELL_TLS_KEY="$BASE/state/tls/server/tls.key" \
+  -e OPENSHELL_TLS_CLIENT_CA="$BASE/state/tls/ca.crt" \
+  -e OPENSHELL_ENABLE_MTLS_AUTH=true \
+  -e OPENSHELL_DOCKER_TLS_CA="$BASE/state/tls/ca.crt" \
+  -e OPENSHELL_DOCKER_TLS_CERT="$BASE/state/tls/client/tls.crt" \
+  -e OPENSHELL_DOCKER_TLS_KEY="$BASE/state/tls/client/tls.key" \
+  quay.io/ai-openshell/gateway:latest
+
+OPENSHELL_LOCAL_TLS_DIR="$BASE/state/tls" \
+  openshell gateway add https://127.0.0.1:8080 --local --name local
+```
+
+Keep the published port equal to the container port (8080). The Docker driver
+runs the sandbox supervisor with host networking and calls back to the
+gateway's bind port, so `-p 18080:8080` leaves the sandbox unable to reach the
+gateway even though the CLI connects fine.
+
+## First run
+
+```bash
+osw doctor                  # CLI, policy lint, image, gateway, providers
+osw up feat-add-category
+```
+
+`up` does, in order:
+
+1. validates `openshell.yaml`, substitutes `${...}` placeholders, and runs
+   `openshell policy lint` on the generated policy;
+2. builds `myapps-agent:dev` if it is missing (`--rebuild` forces it);
+3. creates a sandbox named `<branch-slug>-<hash>`, labelled with the repo and
+   branch and annotated with the raw branch and manifest hash (OpenShell caps
+   names at 19 characters, so the slug is truncated and the hash is over
+   `repo:branch` to avoid cross-repo collisions);
+4. waits for readiness, sets up the GitHub credential helper, clones the branch
+   at `--depth 50`, and runs the manifest's `agent.setup` commands;
+5. attaches to `opencode`.
+
+Re-running `up <branch>` attaches to the existing sandbox. If the manifest
+changed, it warns: filesystem, process and Landlock changes need a recreate
+(`osw up --recreate <branch>`); network rules can be updated live.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `osw up [branch]` | Create/attach and run the agent (`--recreate`, `--rebuild`) |
+| `osw down [branch]` | Refuse dirty/unpushed, then delete the sandbox |
+| `osw export [branch]` | Download `.osw-export/worktree.patch` + `repo.bundle` to `~/osw-exports/` |
+| `osw shell [branch]` | Extra `bash -l` in the sandbox |
+| `osw check [branch]` | Run `make check` inside the sandbox |
+| `osw logs [branch]` | Sandbox logs (`--tail`, `--since 10m`) |
+| `osw policy [branch]` | Effective policy (`--generated` for the local file, `--lint`) |
+| `osw ls` | Sandboxes for this repo |
+| `osw doctor` | Preflight checks |
+
+Global flags may appear before or after the subcommand: `--dry-run` prints
+every mutation without running it; `--openshell PATH` selects a CLI binary.
+
+## The manifest
+
+| Key | Meaning |
+| --- | --- |
+| `repo`, `base_branch` | Names and the branch new sessions start from |
+| `openshell.min_version` | Rejected by `doctor` if the CLI is older |
+| `workspace` | Checkout path inside the sandbox (`/sandbox/repo`) |
+| `image.ref/context/dockerfile` | Workload image and build context |
+| `image.cpu/memory` | Optional cgroup limits; omitted = host's full CPU/RAM |
+| `agent.command` | The agent process (`["opencode"]`) |
+| `agent.setup` | Commands run after clone, inside the sandbox |
+| `agent.forward` | Local ports forwarded from the sandbox |
+| `agent.env` | Non-secret environment |
+| `agent.env_from` | Host env vars to copy in (fallback; prefer providers) |
+| `providers` | Provider instances attached at create time |
+| `model.host/binary` | Host and binary for the model endpoint rule |
+| `policy` | Full OpenShell policy; `${...}` placeholders are substituted |
+
+Available placeholders: `${repo}`, `${base}`, `${branch}`, `${branch_slug}`,
+`${branch_hash}`, `${sandbox}`, `${workspace}`, `${repo_owner}`,
+`${repo_name}`, `${manifest_sha}`, `${git_user_name}`, `${git_user_email}`,
+`${model_host}`, `${model_binary}`, and `${env.NAME}`.
+
+### CPU and memory
+
+`image.cpu` and `image.memory` are optional. Omit them and OpenShell passes no
+cgroup limit, so the sandbox uses the host's full CPU and memory. That is the
+right default for one or two concurrent projects: a CPU cap only slows a large
+Rust build, and on Podman a limit also depends on cgroups v2 plus the user
+socket being delegated.
+
+"No limit" does mean a runaway linker can trigger the host's OOM killer instead
+of being stopped inside the sandbox. If you want a blast-radius guard, set only
+`image.memory` (for example `24Gi` on a 32 GiB host) and leave CPU unlimited.
+Without a CPU cap, cargo runs one rustc per core, so peak memory is higher; set
+`CARGO_BUILD_JOBS` in `agent.env` if that becomes a problem.
+
+The launcher owns the non-negotiable parts of the policy in the sense that it
+never reads them from the agent's environment; they live committed in the
+manifest where they can be reviewed. The network allowlist is the part you will
+edit: Cargo registry, GitHub clone/push/API scoped to `${repo_owner}/${repo_name}`,
+npm, and the model host. Everything else is denied by default.
+
+## Security invariants
+
+- **No host checkout is uploaded.** The sandbox clones from `origin`, so
+  `.env`, `deploy/*.env`, `data/`, `models/`, `target/` and SSH keys cannot
+  cross the boundary by accident.
+- **Credentials come from providers**, not `agent.env`. OpenShell resolves the
+  placeholder at the proxy for allowed destinations only.
+- **Deployment stays on the host.** The image has no Docker/cross, no deploy
+  config and no route to the Odroid. `make deploy-*` is never run in a sandbox.
+- **Filesystem enforcement is `hard_requirement`.** If Landlock cannot enforce
+  the policy, the sandbox fails instead of running unrestricted.
+- **GitHub push is repo-scoped.** The `github_git` rule only permits
+  `git-receive-pack` for `${repo_owner}/${repo_name}.git`; the provider's
+  broader read-only rules still apply.
+
+## Known gaps
+
+- The clone is shallow (`--depth 50`). If `/finish-development` cannot find a
+  merge base with `main`, run `git fetch --unshallow` inside the sandbox first.
+- The image is `rust:1-trixie`, not bookworm, on purpose. OpenShell 0.1.12's
+  seccomp filter denies `setresuid`/`setresgid`, and GNU Make 4.3 (bookworm)
+  calls them from `posix_spawn`, so every recipe fails with "Operation not
+  permitted" ([OpenShell #4102](https://github.com/ai-openshell/openshell/issues/4102)).
+  Make 4.4.1 (trixie) does not, and is the documented workaround. Do not switch
+  the base back to bookworm until that issue is fixed.
+- The image is Linux/amd64-or-arm64 and must be visible to the gateway. For a
+  remote gateway, build and push it; a local `docker build` is not enough.
+- Whisper models and the llama.cpp command-bar endpoint are absent. Those
+  features are host-only for now.
+- GPG commit signing is not configured; commits from the sandbox are unsigned
+  unless you add a key.
+- The pre-push `cargo-audit` hook is not installed (`make hooks` is omitted
+  because the image has no `cargo-audit`). CI repeats the audit when manifests
+  change.
+- OpenShell is 0.1.x. `doctor` checks `openshell.min_version`; bump it
+  deliberately.
+
+## Troubleshooting
+
+**A request is denied.** `osw logs <branch>` shows the destination, binary and
+reason. Add a rule to `policy.network_policies` and re-run `up` (network changes
+hot-reload on a running sandbox via `openshell policy update`, but re-creating
+is simpler while iterating). Do not filter logs with `--level warn`; policy
+events are INFO.
+
+**Binary mismatch.** Rules match the executable that opens the connection or a
+parent process. `git` spawns `/usr/lib/git-core/git-remote-https`; an
+`opencode` npm install may run as `/usr/bin/node`. The log line names the real
+path; add it.
+
+**Push denied.** The GitHub provider is read-only by default. The manifest
+already allows `git-receive-pack` for this repository; if the log shows a
+different path, the remote URL or owner/repo parsing is wrong.
+
+**`gh auth setup-git` failed.** The sandbox has no GitHub provider, or the
+provider injects a variable name other than `GITHUB_TOKEN`/`GH_TOKEN`. Attach
+the provider; for a public read-only clone the helper failure is harmless.
+
+**Model denied.** `model.host` does not match the endpoint your OpenCode
+provider calls. Change it in the manifest and re-run. Streaming model responses
+go through the same L7 rule.
+
+## Extending to another repo
+
+Copy three things: `openshell.yaml`, `.openshell/agent.Dockerfile` (or point
+`image.ref` at a shared image), and an `osw` on `PATH`. Change `repo`,
+`image.ref`, `agent.command`, and the network allowlist. Nothing in
+`scripts/osw` is myapps-specific.
+
+## Open work (next session)
+
+Status as of 2026-12-11. The design is validated end to end against a
+**throwaway** OpenShell gateway: sandbox creation, clone from origin, policy
+enforcement, `make check`, and a shared sccache. Nothing under `/tmp` is meant
+to survive, so start a clean session by setting up a real gateway, then work
+through the items below. Work in this order: items 1-3 are correctness blockers,
+4-6 reach a durable daily setup, 7 is the ship step.
+
+### What was validated
+
+- `osw up <branch>` creates a trixie agent sandbox, clones the branch from
+  `origin`, runs setup, and leaves it ready.
+- Network policy: `git ls-remote` was allowed; `https://example.com` was denied.
+- `make check` ran the whole workspace. Everything passed except one LeanFin
+  test (item 3).
+- sccache sharing: sandbox A populated Redis; sandbox B compiled with **100%
+  cache hits** (453 Rust, 179 C/C++, 14 assembler), 53s warm vs 94s cold.
+  Redis held 635 keys.
+- `osw policy --lint`, `osw doctor`, `osw up --no-attach`, `--recreate` and
+  `--dry-run` work.
+
+### Throwaway environment from the trial
+
+| Thing | Value |
+| --- | --- |
+| CLI | `/tmp/opencode/oshell/bin/openshell` (0.1.12, extracted from the release) |
+| Gateway | container `osw-gateway`, mTLS, `https://127.0.0.1:8080` |
+| Gateway state | `/tmp/opencode/openshell-gw/state` |
+| Supervisor binary | `/tmp/opencode/openshell-gw/openshell-supervisor` |
+| CLI config | `XDG_CONFIG_HOME=/tmp/opencode/openshell-config` |
+| Redis | container `sccache-redis`, `127.0.0.1:6379`, **RAM only, no volume** |
+| Sandboxes | `feat-osw-trial-4200`, `feat-cache-b-9435` |
+
+To resume that exact environment (only useful for debugging the open items):
+
+```bash
+export XDG_CONFIG_HOME=/tmp/opencode/openshell-config
+export XDG_DATA_HOME=/tmp/opencode/openshell-data
+export OPENSHELL_LOCAL_TLS_DIR=/tmp/opencode/openshell-gw/state/tls
+export OSW_OPENSHELL=/tmp/opencode/oshell/bin/openshell
+```
+
+When done, delete the sandboxes, `docker rm -f osw-gateway sccache-redis`, and
+remove `/tmp/opencode/{oshell,openshell-gw,openshell-config,openshell-data}`.
+
+### 1. Fix concurrent port forwarding (blocker)
+
+`osw up` always passes `agent.forward` (`[3000]`). A second sandbox fails
+because host port 3000 is already forwarded. This is why two sandboxes exist
+after the interrupted run: B was created before the forward failed.
+
+Actions in `scripts/osw`:
+
+- add `osw up --no-forward`; and/or
+- probe the port in Python and skip it with a warning instead of failing; and/or
+- remove `agent.forward` from the default manifest and make it opt-in.
+
+Test: two `osw up --no-attach` in a row; both succeed; `openshell forward list`
+shows one live forward or none, and no create failure.
+
+### 2. Podman image builder (blocker for Podman)
+
+`ensure_image()` hardcodes `docker build` and `docker image inspect`. A Podman
+gateway needs the image in Podman, usually as `localhost/myapps-agent:dev`.
+
+Add `image.builder: auto|docker|podman` (default `auto`: use `docker` if
+present, otherwise `podman`) and use the selected CLI in `ensure_image`.
+Update the manifest docs and the "Docker available" prerequisite to mention
+Podman.
+
+Test: gateway with `compute_driver = "podman"`, rootless socket enabled,
+`image.ref: localhost/myapps-agent:dev`, then `osw up --no-attach`. Confirm the
+supervisor reaches `host.openshell.internal:6379` under Podman too.
+
+### 3. Chase `delete_manual_account` (blocker for a green `make check`)
+
+Repro inside a sandbox:
+
+```bash
+openshell sandbox exec -n <sandbox> --no-login-shell \
+  --workdir /sandbox/repo -- bash -lc \
+  'ulimit -n 65535; cargo test -p myapps-leanfin --test integration -- --test-threads=1'
+```
+
+Observed: 227 passed, `leanfin::manual_accounts::delete_manual_account`
+(`crates/myapps-leanfin/tests/leanfin/manual_accounts.rs:253`) returns **405**
+where it expects **303**.
+
+Known facts:
+
+- The same test passes alone inside the sandbox.
+- The full LeanFin integration binary fails in the sandbox, both parallel and
+  serial.
+- The same command on the host passed **228/228**.
+- Raising `ulimit -n` to 65535 did not help. The sandbox starts with soft
+  `1024` and hard `524288`; this is not the cause.
+- It is not a policy denial: other POSTs and the same route in isolation work.
+
+Next moves: temporarily print the response status, headers (especially
+`Allow`), body and the `id` in that test, then run the full binary with
+`--nocapture`. The harness uses a real TCP server (`http_transport`), so a
+405 from a stale/other `TestServer` is a plausible lead. If so, bisect the
+preceding modules (`labels` runs immediately before `manual_accounts` in serial
+order), then compare host vs sandbox env. Do not change product code until the
+response is understood; if it is `http_transport` flakiness, fixing the harness
+(not the route) is the likely resolution.
+
+### 4. Make `up` resumable
+
+If a sandbox exists but `/sandbox/repo` is missing (interrupted create), `osw up`
+currently attaches and calls it ready. Add a workspace check: if the
+checkout is absent, re-run `pre_setup`, `seed_repo` and `post_setup`; or delete
+and recreate. Test by removing `/sandbox/repo` inside a sandbox and re-running
+`osw up --no-attach`.
+
+### 5. Real gateway and providers
+
+- Install OpenShell properly (system installer, or the container recipe above
+  with `$HOME` paths). Do not keep using `/tmp`.
+- Create the providers:
+
+  ```bash
+  openshell provider create --name my-github --type github --from-existing
+  openshell provider create --name my-model  --type <profile> --from-existing
+  ```
+
+- Set `providers: [my-github, my-model]` and `model.host` to the endpoint
+  OpenCode actually calls. Run `osw doctor`; expect no provider warnings.
+- Run `osw up <branch>` interactively, make a trivial change, and run
+  `/finish-development` from inside the sandbox.
+
+### 6. Redis durability
+
+The trial Redis holds the cache in RAM with no volume. Choose one:
+
+- Redis: `-v sccache-redis-data:/data --appendonly yes --maxmemory 2gb
+  --maxmemory-policy allkeys-lru`; or
+- MinIO/S3 if the shared cache will outgrow the RAM you want to give it.
+
+Re-run the two-sandbox proof after the change: second `cargo check` should hit
+the cache and `redis-cli dbsize` should stay non-zero across a restart.
+
+### 7. Teardown and ship
+
+- Test `osw down` with clean and dirty work; test `osw export` then
+  `osw down --force`.
+- Remove the throwaway gateway, sandboxes and Redis.
+- Commit on a branch (`make bump-minor` for a new capability), update docs for
+  any behavior that changed, and open the PR.
+
+Current files for this work: `openshell.yaml`, `.openshell/agent.Dockerfile`,
+`scripts/osw`, this document, plus the `.gitignore`/`AGENTS.md` entries. The
+agent image is `myapps-agent:dev`; it is built on `rust:1-trixie` for the Make
+4.4.1 workaround and includes sccache 0.15.0.
+

@@ -1,0 +1,189 @@
+# OpenShell workspace manifest — one file per repo.
+#
+# Start a sandboxed session with:  osw up <branch>
+# Everything below is read by the repo-agnostic `scripts/osw` launcher.
+# The `policy:` block is extracted, `${...}`-substituted and validated with
+# `openshell policy lint` before the sandbox is created. Never put secrets here.
+
+schema: 1
+
+repo: myapps
+base_branch: main
+
+openshell:
+  min_version: "0.1.12"
+  workspace: default
+
+# Sandbox-side location of the checkout. The image's WORKDIR is /sandbox;
+# `openshell sandbox download` only permits paths under it.
+workspace: /sandbox/repo
+
+image:
+  ref: myapps-agent:dev
+  context: .openshell
+  dockerfile: agent.Dockerfile
+  # Optional cgroup limits. Omit both to give the sandbox the host's full
+  # CPU/RAM. A memory cap is still worth considering as an OOM blast radius
+  # guard; a CPU cap mostly slows a single-project build down.
+  # cpu: "4"
+  # memory: 8Gi
+
+agent:
+  command: ["opencode"]
+  # Local ports to forward from the sandbox (e.g. the dev server).
+  # Comment this out if the port is already bound on the host.
+  forward: [3000]
+  setup:
+    - git config --global user.name "${git_user_name}"
+    - git config --global user.email "${git_user_email}"
+    - mkdir -p data
+  env:
+    BIND_ADDR: 127.0.0.1:3000
+    DATABASE_URL: sqlite://data/myapps.db
+    # sandbox exec does not inherit the image ENV; make the toolchain explicit.
+    RUSTUP_HOME: /usr/local/rustup
+    CARGO_HOME: /home/sandbox/.cargo
+    PATH: /usr/local/cargo/bin:/home/sandbox/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+    # sccache: per-sandbox daemon, shared Redis backend.
+    RUSTC_WRAPPER: sccache
+    CARGO_INCREMENTAL: "0"
+    SCCACHE_DIR: /home/sandbox/.cache/sccache
+    SCCACHE_CACHE_SIZE: 5G
+    SCCACHE_SERVER_UDS: /tmp/sccache.sock
+    SCCACHE_REDIS_ENDPOINT: redis://host.openshell.internal:6379
+  # Prefer providers for credentials. `env_from` is the fallback for a quick
+  # trial; values are visible to the agent inside the sandbox.
+  env_from: []
+  # env_from: [OPENROUTER_API_KEY]
+
+# Provider instances created on the host with `openshell provider create`.
+# Attach the model provider and the GitHub provider here. Empty means the
+# sandbox starts without model/GitHub credentials.
+providers: []
+# providers: [my-model, my-github]
+
+# Host + binary used for the model endpoint rule. Change the host to match
+# your OpenCode provider (e.g. api.anthropic.com, openrouter.ai, api.openai.com).
+model:
+  host: openrouter.ai
+  binary: /usr/bin/node
+
+policy:
+  version: 1
+
+  filesystem_policy:
+    include_workdir: true
+    read_only:
+      - /usr
+      - /usr/local
+      - /lib
+      - /lib64
+      - /etc
+      - /proc
+      - /var/log
+      - /dev/urandom
+      - /dev/zero
+    read_write:
+      - /sandbox
+      - /home/sandbox
+      - /tmp
+      - /dev/null
+
+  landlock:
+    compatibility: hard_requirement
+
+  process:
+    run_as_user: sandbox
+    run_as_group: sandbox
+
+  network_policies:
+    cargo_registry:
+      name: cargo-registry
+      endpoints:
+        - host: index.crates.io
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-only
+        - host: static.crates.io
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-only
+      binaries:
+        - path: /usr/local/rustup/toolchains/*/bin/cargo
+        - path: /usr/local/cargo/bin/cargo
+
+    github_git:
+      name: github-git
+      endpoints:
+        - host: github.com
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          rules:
+            - allow: { method: GET, path: "/${repo_owner}/${repo_name}.git/info/refs*" }
+            - allow: { method: GET, path: "/${repo_owner}/${repo_name}/info/refs*" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}.git/git-upload-pack" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}/git-upload-pack" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}.git/git-receive-pack" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}/git-receive-pack" }
+      binaries:
+        - path: /usr/bin/git
+        - path: /usr/local/bin/git
+        # git spawns this helper to speak Smart HTTP
+        - path: /usr/lib/git-core/git-remote-https
+        - path: /usr/lib/git-core/git-remote-http
+
+    github_api:
+      name: github-api
+      endpoints:
+        - host: api.github.com
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          rules:
+            - allow: { method: "*", path: "/repos/${repo_owner}/${repo_name}" }
+            - allow: { method: "*", path: "/repos/${repo_owner}/${repo_name}/**" }
+            - allow: { method: GET, path: "/user" }
+      binaries:
+        - path: /usr/bin/gh
+        - path: /usr/local/bin/gh
+
+    npm_registry:
+      name: npm-registry
+      endpoints:
+        - host: registry.npmjs.org
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-only
+          allow_encoded_slash: true
+      binaries:
+        - path: /usr/bin/node
+        - path: /usr/local/bin/node
+
+    model_api:
+      name: model-api
+      # If your provider profile already contributes this endpoint, the two
+      # rules coexist as long as protocol/enforcement agree. Remove this block
+      # if the gateway rejects it as a conflicting endpoint.
+      endpoints:
+        - host: ${model_host}
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-write
+      binaries:
+        - path: ${model_binary}
+        - path: /usr/bin/opencode
+        - path: /usr/local/bin/opencode
+
+    sccache_redis:
+      name: sccache-redis
+      endpoints:
+        - host: host.openshell.internal
+          port: 6379
+          protocol: tcp
+      binaries:
+        - path: /usr/local/bin/sccache
