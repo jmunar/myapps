@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -23,6 +23,8 @@ pub async fn convert_to_wav(input: &Path) -> anyhow::Result<std::path::PathBuf> 
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        // A dropped request (phone closed the tab) must not leave it running.
+        .kill_on_drop(true)
         .status()
         .await?;
 
@@ -53,7 +55,10 @@ pub async fn transcribe(config: &Config, wav_path: &Path, model: &str) -> anyhow
 /// checked before converting so a busy slot costs no ffmpeg run, and remove
 /// the clip and its WAV whatever happens.
 pub async fn transcribe_clip(config: &Config, clip: &Path, model: &str) -> anyhow::Result<String> {
-    let result = async {
+    // Removed on drop, so a request dropped mid-way (phone closed the tab)
+    // leaves no recording behind either.
+    let _cleanup = RemoveOnDrop([clip.to_path_buf(), clip.with_extension("16k.wav")]);
+    async {
         let _permit = try_slot()?;
         let wav = convert_to_wav(clip).await?;
         run_whisper(
@@ -63,10 +68,17 @@ pub async fn transcribe_clip(config: &Config, clip: &Path, model: &str) -> anyho
         )
         .await
     }
-    .await;
-    let _ = tokio::fs::remove_file(clip).await;
-    let _ = tokio::fs::remove_file(clip.with_extension("16k.wav")).await;
-    result
+    .await
+}
+
+struct RemoveOnDrop([PathBuf; 2]);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn try_slot() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
@@ -100,6 +112,9 @@ async fn run_whisper(
             "-l",
             "auto",
         ])
+        // Dropping the future frees the slot, so the process must die with it,
+        // or a second whisper could start next to it.
+        .kill_on_drop(true)
         .output()
         .await?;
 
@@ -153,5 +168,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(held.unwrap(), "ok");
         assert!(busy.unwrap_err().to_string().contains("busy"));
+    }
+
+    /// A run whose future is dropped (the request went away) is killed, not
+    /// left running outside the slot. The fake writes `done` after 1 s; a
+    /// killed one never does.
+    #[tokio::test]
+    async fn a_dropped_run_kills_whisper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("myapps-whisper-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let done = dir.join("done");
+        let script = dir.join("slow-whisper");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 1\ntouch {}\n", done.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin = script.to_string_lossy();
+        let wav = dir.join("in.wav");
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            run_queued(&bin, "model", &wav),
+        )
+        .await;
+        assert!(dropped.is_err(), "the run should still be going at 200 ms");
+
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let survived = done.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            !survived,
+            "whisper kept running after its request was dropped"
+        );
     }
 }
