@@ -711,6 +711,134 @@ def post_setup(manifest: dict, ctx: dict, name: str) -> None:
         exec_in(name, ["bash", "-c", cmd], workdir=ctx["workspace"])
 
 
+def inspect_workspace(ctx: dict, name: str) -> tuple[str, str]:
+    """Classify the workspace path inside the sandbox.
+
+    Returns `(state, detail)`, where state is one of:
+
+    - `missing`: nothing at the path, an empty directory, or the remains of an
+      interrupted clone (a `.git` and nothing usable), which a create that dies
+      mid-clone leaves behind;
+    - `foreign`: a non-empty directory that is not a checkout of its own;
+    - `broken`: a checkout that `git status` cannot read (an interrupted clone
+      with missing objects);
+    - `ready`: a git work tree rooted exactly at the path, `detail` is the
+      checked-out branch (empty for a detached HEAD, such as a rebase).
+
+    A checkout is never deleted: `foreign` and `broken` are reported for a human
+    to repair or recreate, and a checkout on the wrong branch or a rebase in
+    progress is left alone and reported. A bare `git -C <dir>` is not enough: it
+    walks up to an enclosing repository, so the work tree's top level has to be
+    the workspace itself.
+    """
+    if DRY:
+        return "ready", ctx["branch"]
+    workspace = ctx["workspace"]
+    if exec_in(name, ["test", "-d", workspace], check=False, capture=True).returncode:
+        return "missing", ""
+    inside = exec_in(
+        name,
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        workdir=workspace,
+        check=False,
+        capture=True,
+    )
+    top = exec_in(
+        name,
+        ["git", "rev-parse", "--show-toplevel"],
+        workdir=workspace,
+        check=False,
+        capture=True,
+    )
+    if (
+        inside.returncode != 0
+        or inside.stdout.strip() != "true"
+        or top.returncode != 0
+        or os.path.normpath(top.stdout.strip()) != os.path.normpath(workspace)
+    ):
+        listing = exec_in(
+            name,
+            ["bash", "-c", 'shopt -s dotglob; ls -A -- "$1"', "osw", workspace],
+            check=False,
+            capture=True,
+        )
+        entries = [l for l in (listing.stdout or "").splitlines() if l.strip()]
+        # Only `.git` is a partial clone of its own; anything beside it was put
+        # there by something else and is not ours to delete.
+        if all(e == ".git" for e in entries):
+            return "missing", ""
+        return ("foreign" if entries else "missing"), ""
+    # An interrupted clone leaves a directory git recognises but whose objects
+    # are incomplete or corrupt, which `status` then trips over, so a checkout
+    # the sandbox cannot read is refused rather than trusted. This runs before
+    # the branch check: a damaged HEAD does not even resolve, which would
+    # otherwise pass for a detached one and be reported as work in progress.
+    if exec_in(
+        name,
+        ["git", "status", "--porcelain"],
+        workdir=workspace,
+        check=False,
+        capture=True,
+    ).returncode != 0:
+        return "broken", ""
+    branch = exec_in(
+        name,
+        ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+        workdir=workspace,
+        check=False,
+        capture=True,
+    ).stdout.strip()
+    return "ready", branch
+
+
+def prepare_workspace(root: Path, manifest: dict, ctx: dict, name: str) -> bool:
+    """Create or repair the checkout inside the sandbox.
+
+    Returns whether a usable checkout is in place afterwards. `up` is
+    resumable, and a create interrupted before the clone leaves a sandbox that
+    `wait_ready` calls ready but with no workspace at all: re-running `up` used
+    to attach to it and call it fine.
+    """
+    state, current = inspect_workspace(ctx, name)
+    if state == "ready":
+        if current != ctx["branch"]:
+            warn(
+                f"{ctx['workspace']} has {current or 'no branch'} checked out, "
+                f"not {ctx['branch']}; leaving it alone (use --recreate)"
+            )
+        return True
+    if state == "broken":
+        warn(
+            f"{ctx['workspace']} is a damaged checkout; it is not touched. Run "
+            f"`git fetch --all` in `osw shell {ctx['branch']}`, or `osw up "
+            f"--recreate {ctx['branch']}`"
+        )
+        return False
+    if state == "foreign":
+        warn(
+            f"{ctx['workspace']} exists but is not a checkout; it is not touched. "
+            f"Move it aside in `osw shell {ctx['branch']}`, or use `osw up "
+            f"--recreate {ctx['branch']}`"
+        )
+        return False
+    workspace = ctx["workspace"]
+    say(f"{workspace} is missing or empty; seeding it...")
+    if DRY:
+        pre_setup(name)
+        seed_repo(root, ctx, name)
+        post_setup(manifest, ctx, name)
+        return True
+    # `git clone` refuses a non-empty target, so clear whatever a half-finished
+    # attempt left (an empty workspace included). Only `missing` reaches here,
+    # so there is nothing in it worth keeping.
+    exec_in(name, ["rm", "-rf", "--", workspace], check=False, capture=True)
+    exec_in(name, ["mkdir", "-p", str(Path(workspace).parent)])
+    pre_setup(name)
+    seed_repo(root, ctx, name)
+    post_setup(manifest, ctx, name)
+    return True
+
+
 def attach(manifest: dict, ctx: dict, name: str) -> int:
     command = (manifest.get("agent") or {}).get("command") or ["opencode"]
     if isinstance(command, str):
@@ -787,7 +915,12 @@ def cmd_up(args) -> int:
                 "and process changes need `osw up --recreate`"
             )
         start_if_needed(name)
+        # A create interrupted before the clone leaves a sandbox that is
+        # running but has no checkout; finish it here instead of attaching.
+        ready = prepare_workspace(root, manifest, ctx, name)
         start_forwards(name, ports)
+        if not ready:
+            return 1
         if args.no_attach:
             say(f"sandbox {name} is ready; attach with `osw up {ctx['branch']}`")
             return 0
@@ -855,9 +988,8 @@ def cmd_up(args) -> int:
     say(f"creating sandbox {name}...")
     osw(*argv)
     wait_ready(name)
-    pre_setup(name)
-    seed_repo(root, ctx, name)
-    post_setup(manifest, ctx, name)
+    if not prepare_workspace(root, manifest, ctx, name):
+        return 1
     start_forwards(name, ports)
     if args.no_attach:
         say(f"sandbox {name} is ready; attach with `osw up {ctx['branch']}`")

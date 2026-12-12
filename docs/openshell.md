@@ -188,11 +188,26 @@ Re-running `up <branch>` attaches to the existing sandbox. If the manifest
 changed, it warns: filesystem, process and Landlock changes need a recreate
 (`osw up --recreate <branch>`); network rules can be updated live.
 
+### Resumable `up`
+
+A create that dies before the clone finishes leaves a sandbox that is running
+with no checkout. Every `up` therefore checks the workspace first, and, when
+the path is missing, empty, or the remains of an interrupted clone (a `.git`
+and nothing else), re-runs the credential helper, the clone and `agent.setup`.
+On a healthy checkout the check is three git commands and changes nothing.
+
+It never deletes a checkout. If the path exists but is not this checkout —
+something else's files, a damaged repository that `git status` cannot read, a
+different branch, or a rebase in progress — `up` warns and, except for a
+different branch or a rebase, exits non-zero while leaving the directory alone.
+Repair a damaged checkout with `git fetch --all` in `osw shell <branch>`, or
+start over with `osw up --recreate <branch>`.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `osw up [branch]` | Create/attach and run the agent (`--recreate`, `--rebuild`, `--no-forward`) |
+| `osw up [branch]` | Create/attach and run the agent, re-seeding a missing checkout (`--recreate`, `--rebuild`, `--no-forward`) |
 | `osw down [branch]` | Refuse dirty/unpushed, then delete the sandbox |
 | `osw export [branch]` | Download `.osw-export/worktree.patch` + `repo.bundle` to `~/osw-exports/` |
 | `osw forward <sandbox>` | Start `agent.forward` ports for a sandbox that is already running |
@@ -506,13 +521,27 @@ variables (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `OPENSHELL_GATEWAY*`,
 `OPENSHELL_LOCAL_TLS_DIR`, `OPENSHELL_WORKSPACE`). `wait_ready` also bounds each
 probe with a 30s timeout so a hung exec fails fast instead of eating the budget.
 
-### 4. Make `up` resumable
+### 4. Make `up` resumable — done
 
-If a sandbox exists but `/sandbox/repo` is missing (interrupted create), `osw up`
-currently attaches and calls it ready. Add a workspace check: if the
-checkout is absent, re-run `pre_setup`, `seed_repo` and `post_setup`; or delete
-and recreate. Test by removing `/sandbox/repo` inside a sandbox and re-running
-`osw up --no-attach`.
+`up` used to attach to a sandbox left behind by an interrupted create and call
+it ready, even though `/sandbox/repo` did not exist. Every `up` now classifies
+the workspace first (`inspect_workspace`) and `prepare_workspace` re-runs
+`pre_setup`, `seed_repo` and `post_setup` when there is nothing to keep.
+
+- `missing` — no path, an empty directory, or a `.git` and nothing else — is
+  re-seeded, which is the interrupted-create case.
+- `foreign`, `broken` (a checkout `git status` cannot read), a checkout on a
+  different branch, and a detached HEAD (a rebase in progress) are **never**
+  deleted: `up` warns and leaves the work alone, exiting non-zero except for the
+  last two.
+- `git -C <dir> rev-parse` walks up to an enclosing repository, so the check
+  requires the work tree's top level to be the workspace itself; an empty
+  leftover directory was otherwise indistinguishable from a good checkout.
+
+Tested against the Podman throwaway gateway by mutating `/sandbox/repo` in
+`osw-podman-tes-c9e3` between runs: removed, empty, `.git` only, a stray file,
+cloned on `main`, detached HEAD and a commit with its tree object deleted; the
+healthy path re-runs nothing.
 
 ### 5. Real gateway and providers
 
