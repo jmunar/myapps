@@ -85,7 +85,7 @@ pub async fn import_csv_balances(
         }
 
         // Validate date format
-        if date_str.parse::<jiff::civil::Date>().is_err() {
+        if chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").is_err() {
             errors.push(SkippedRow {
                 line,
                 reason: format!("Invalid date format: '{date_str}' (expected YYYY-MM-DD)"),

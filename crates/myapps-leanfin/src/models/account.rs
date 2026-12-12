@@ -1,3 +1,5 @@
+use chrono::NaiveDateTime;
+
 #[derive(sqlx::FromRow)]
 pub struct Account {
     pub id: i64,
@@ -7,7 +9,7 @@ pub struct Account {
     pub iban: Option<String>,
     pub session_id: String,
     pub account_uid: String,
-    pub session_expires_at: String,
+    pub session_expires_at: NaiveDateTime,
     pub balance_amount: Option<f64>,
     pub balance_currency: Option<String>,
     pub account_type: String,
@@ -15,7 +17,7 @@ pub struct Account {
     pub asset_category: Option<String>,
     pub color: Option<String>,
     pub archived: bool,
-    pub created_at: String,
+    pub created_at: NaiveDateTime,
 }
 
 impl Account {

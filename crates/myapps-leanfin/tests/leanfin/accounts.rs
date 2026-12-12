@@ -356,9 +356,7 @@ async fn reauth_keeps_ibans_distinct_and_refreshes_both_siblings() {
 
     // The bank returns both accounts with FRESH (rotated) UIDs. Order is reversed
     // vs. the DB to exercise the previous "first account wins" bug.
-    let new_expiry = myapps_core::auth::sqlite_timestamp(
-        std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 86_400),
-    );
+    let new_expiry = (chrono::Utc::now() + chrono::Duration::days(90)).naive_utc();
     let session_accounts = vec![
         SessionAccount {
             uid: "new_uid_b".into(),
@@ -386,14 +384,14 @@ async fn reauth_keeps_ibans_distinct_and_refreshes_both_siblings() {
     assert_eq!(updated, 2, "both sibling accounts should be refreshed");
 
     // Each account keeps its own IBAN and gets the matching fresh UID + session.
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, chrono::NaiveDateTime)> = sqlx::query_as(
         "SELECT iban, account_uid, session_id, session_expires_at FROM leanfin_accounts WHERE bank_name = 'TwinBank' ORDER BY iban",
     )
     .fetch_all(&app.pool)
     .await
     .unwrap();
 
-    let now = myapps_core::auth::now();
+    let now = chrono::Utc::now().naive_utc();
     assert_eq!(rows.len(), 2);
     let (iban_a, uid_a, sess_a, exp_a) = &rows[0];
     let (iban_b, uid_b, sess_b, exp_b) = &rows[1];
@@ -440,9 +438,7 @@ async fn reauth_fallback_updates_account_without_stored_iban() {
             .await
             .unwrap();
 
-    let new_expiry = myapps_core::auth::sqlite_timestamp(
-        std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 86_400),
-    );
+    let new_expiry = (chrono::Utc::now() + chrono::Duration::days(90)).naive_utc();
     let session_accounts = vec![SessionAccount {
         uid: "fresh_uid".into(),
         account_id: Some(AccountId {
@@ -461,7 +457,7 @@ async fn reauth_fallback_updates_account_without_stored_iban() {
     .await;
     assert_eq!(updated, 1);
 
-    let (iban, uid, exp): (Option<String>, String, String) = sqlx::query_as(
+    let (iban, uid, exp): (Option<String>, String, chrono::NaiveDateTime) = sqlx::query_as(
         "SELECT iban, account_uid, session_expires_at FROM leanfin_accounts WHERE id = ?",
     )
     .bind(reauth_id)
@@ -471,7 +467,7 @@ async fn reauth_fallback_updates_account_without_stored_iban() {
 
     assert_eq!(iban.as_deref(), Some("ES99 9999 9999 9999 9999 9999"));
     assert_eq!(uid, "fresh_uid");
-    assert!(exp.as_str() > myapps_core::auth::now().as_str());
+    assert!(exp > chrono::Utc::now().naive_utc());
 }
 
 // ── Account coloring tests ──────────────────────────────────────

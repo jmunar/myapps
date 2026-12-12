@@ -1,6 +1,4 @@
-use jiff::civil::Date;
-use jiff::civil::Weekday;
-use jiff::{ToSpan, Zoned};
+use chrono::Datelike;
 
 #[tokio::test]
 async fn balance_evolution_page_renders_with_nav_and_controls() {
@@ -175,7 +173,7 @@ async fn data_endpoint_contains_balance_data_as_json_arrays() {
     assert_eq!(p["values"].as_array().unwrap().len(), dates.len());
     assert_eq!(p["starts"].as_array().unwrap().len(), dates.len());
     assert!(
-        dates[0].as_str().unwrap().parse::<Date>().is_ok(),
+        chrono::NaiveDate::parse_from_str(dates[0].as_str().unwrap(), "%Y-%m-%d").is_ok(),
         "dates should be ISO days: {dates:?}"
     );
 }
@@ -239,7 +237,7 @@ async fn single_snapshot_with_historical_transactions_shows_full_series() {
             .unwrap();
 
     // Insert a single snapshot at today with balance 1000
-    let today = myapps_core::clock::today();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let timestamp = format!("{today}T06:00:00Z");
     let snap_result = sqlx::query(
         "INSERT INTO leanfin_balance_snapshots (account_id, timestamp, date, balance, balance_type) VALUES (?, ?, ?, 1000.0, 'ITAV')"
@@ -253,8 +251,12 @@ async fn single_snapshot_with_historical_transactions_shows_full_series() {
     let snap_id = snap_result.last_insert_rowid();
 
     // Insert transactions on earlier dates, linked to this snapshot
-    let yesterday = myapps_core::clock::days_ago(1);
-    let two_days_ago = myapps_core::clock::days_ago(2);
+    let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let two_days_ago = (chrono::Utc::now() - chrono::Duration::days(2))
+        .format("%Y-%m-%d")
+        .to_string();
 
     sqlx::query(
         "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description, snapshot_id) VALUES (?, 'tx1', ?, -50.0, 'EUR', 'Purchase', ?)"
@@ -434,7 +436,9 @@ async fn insert_stale_manual_account(
     .unwrap()
     .last_insert_rowid();
 
-    let date = myapps_core::clock::days_ago(days_ago);
+    let date = (chrono::Utc::now() - chrono::Duration::days(days_ago))
+        .format("%Y-%m-%d")
+        .to_string();
     sqlx::query(
         "INSERT INTO leanfin_balance_snapshots (account_id, timestamp, date, balance, balance_type) VALUES (?, ?, ?, ?, 'MANUAL')",
     )
@@ -681,9 +685,9 @@ async fn every_point_carries_the_start_of_the_period_it_closes() {
     }
     // Weekly buckets: each period starts the day after the one before ends.
     for pair in dates.windows(2) {
-        let prev = pair[0].parse::<Date>().unwrap();
-        let next = pair[1].parse::<Date>().unwrap();
-        assert_eq!(next, prev + 7.days());
+        let prev = chrono::NaiveDate::parse_from_str(&pair[0], "%Y-%m-%d").unwrap();
+        let next = chrono::NaiveDate::parse_from_str(&pair[1], "%Y-%m-%d").unwrap();
+        assert_eq!(next, prev + chrono::Duration::days(7));
     }
 }
 
@@ -710,11 +714,11 @@ async fn a_twelve_month_window_is_bucketed_by_month() {
         "a year of seeded history should produce several monthly points"
     );
     for (start, end) in starts.iter().zip(&dates) {
-        let start = start.parse::<Date>().unwrap();
-        let end = end.parse::<Date>().unwrap();
+        let start = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap();
+        let end = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap();
         assert_eq!(start.day(), 1, "a monthly bucket starts on the 1st");
         assert_ne!(
-            (end + 1.days()).month(),
+            (end + chrono::Duration::days(1)).month(),
             end.month(),
             "a monthly bucket ends on a month end"
         );
@@ -757,10 +761,11 @@ async fn the_running_period_is_dropped_when_the_plus_is_off() {
     // The running month is the only difference, and it is the newest bucket.
     assert_eq!(with.len(), without.len() + 1);
     assert_eq!(&with[..without.len()], &without[..]);
-    let today = Zoned::now().date();
-    let last_complete = without.last().unwrap().parse::<Date>().unwrap();
+    let today = chrono::Utc::now().date_naive();
+    let last_complete =
+        chrono::NaiveDate::parse_from_str(without.last().unwrap(), "%Y-%m-%d").unwrap();
     assert!(
-        last_complete < today.with().day(1).build().unwrap(),
+        last_complete < today.with_day(1).unwrap(),
         "the last complete month must end before the running one begins"
     );
 }
@@ -844,10 +849,10 @@ async fn data_endpoint_falls_back_to_the_default_window_on_junk() {
         let dates: Vec<String> =
             serde_json::from_value(chart_payload(&body)["dates"].clone()).unwrap();
         for date in &dates {
-            let d = date.parse::<Date>().unwrap();
+            let d = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
             assert_eq!(
                 d.weekday(),
-                Weekday::Sunday,
+                chrono::Weekday::Sun,
                 "window={window} was not bucketed weekly"
             );
         }

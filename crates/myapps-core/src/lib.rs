@@ -1,6 +1,5 @@
 pub mod auth;
 pub mod cli;
-pub mod clock;
 pub mod command;
 pub mod components;
 pub mod config;

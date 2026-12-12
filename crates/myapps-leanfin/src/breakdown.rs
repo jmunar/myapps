@@ -16,8 +16,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect},
     routing::get,
 };
-use jiff::Zoned;
-use jiff::civil::Date;
+use chrono::NaiveDate;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -236,7 +235,7 @@ async fn chart_data(
     }
 
     let window = Window::parse(params.window.as_deref());
-    let today = Zoned::now().date();
+    let today = chrono::Utc::now().date_naive();
     let periods = period::periods(
         window,
         period::parse_include_current(params.current.as_deref()),
@@ -272,7 +271,7 @@ async fn chart_data(
     // the window knows where a bucket ends.
     let mut data_map: HashMap<(String, i64), f64> = HashMap::new();
     for p in &raw {
-        let Ok(d) = p.date.parse::<Date>() else {
+        let Ok(d) = NaiveDate::parse_from_str(&p.date, "%Y-%m-%d") else {
             continue;
         };
         let end = period::iso(period::bucket_end_for(periods.bucket, d));

@@ -228,9 +228,7 @@ async fn chart_payload_matrix_matches_the_category_count() {
 // silently vanishes from the chart and the endpoint still answers 200 — so
 // these assert the totals, not the status.
 
-use jiff::civil::Date;
-use jiff::civil::Weekday;
-use jiff::{ToSpan, Zoned};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 
 /// A user with one account, one group, one label and nothing else, so every
 /// figure in the payload is one this test put there.
@@ -284,8 +282,8 @@ async fn fresh_fixture(app: &myapps_test_harness::TestApp) -> Fixture {
 }
 
 /// A spend of `amount` on `date`, fully allocated to the fixture's label.
-async fn spend_on(app: &myapps_test_harness::TestApp, f: &Fixture, date: Date, amount: f64) {
-    let date = date.strftime("%Y-%m-%d").to_string();
+async fn spend_on(app: &myapps_test_harness::TestApp, f: &Fixture, date: NaiveDate, amount: f64) {
+    let date = date.format("%Y-%m-%d").to_string();
     let txn: i64 = sqlx::query_scalar(
         "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency,
              description, counterparty)
@@ -353,22 +351,22 @@ fn matrix_total(payload: &serde_json::Value) -> f64 {
         .sum()
 }
 
-fn iso_dates(value: &serde_json::Value) -> Vec<Date> {
+fn iso_dates(value: &serde_json::Value) -> Vec<NaiveDate> {
     value
         .as_array()
         .unwrap()
         .iter()
-        .map(|d| d.as_str().unwrap().parse::<Date>().unwrap())
+        .map(|d| NaiveDate::parse_from_str(d.as_str().unwrap(), "%Y-%m-%d").unwrap())
         .collect()
 }
 
 /// The start of each bucket — the day after the previous bucket ended.
-fn starts(payload: &serde_json::Value) -> Vec<Date> {
+fn starts(payload: &serde_json::Value) -> Vec<NaiveDate> {
     iso_dates(&payload["starts"])
 }
 
 /// The end of each bucket, which is what the chart plots a bar against.
-fn dates(payload: &serde_json::Value) -> Vec<Date> {
+fn dates(payload: &serde_json::Value) -> Vec<NaiveDate> {
     iso_dates(&payload["dates"])
 }
 
@@ -376,18 +374,18 @@ fn dates(payload: &serde_json::Value) -> Vec<Date> {
 async fn daily_buckets_cover_every_day_of_the_window() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     let p = payload(&app, f.group, "30d").await;
     let d = dates(&p);
 
-    let today = Zoned::now().date();
+    let today = Utc::now().date_naive();
     // 30 whole days that have run their course, plus the one we are in.
     assert_eq!(d.len(), 31);
-    assert_eq!(d[0], today - 30.days());
+    assert_eq!(d[0], today - Duration::days(30));
     assert_eq!(*d.last().unwrap(), today);
     for pair in d.windows(2) {
-        assert_eq!(pair[1], pair[0] + 1.days(), "days must be dense");
+        assert_eq!(pair[1], pair[0] + Duration::days(1), "days must be dense");
     }
 }
 
@@ -395,7 +393,7 @@ async fn daily_buckets_cover_every_day_of_the_window() {
 async fn weekly_buckets_all_land_on_a_sunday() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     let p = payload(&app, f.group, "10w").await;
     let d = dates(&p);
@@ -403,15 +401,15 @@ async fn weekly_buckets_all_land_on_a_sunday() {
     for date in &d {
         assert_eq!(
             date.weekday(),
-            Weekday::Sunday,
+            chrono::Weekday::Sun,
             "bucket {date} is not a week end"
         );
     }
     for pair in d.windows(2) {
-        assert_eq!(pair[1], pair[0] + 7.days());
+        assert_eq!(pair[1], pair[0] + Duration::days(7));
     }
     assert!(
-        *d.last().unwrap() >= Zoned::now().date(),
+        *d.last().unwrap() >= Utc::now().date_naive(),
         "the current, incomplete week must still have a bucket"
     );
 }
@@ -420,7 +418,7 @@ async fn weekly_buckets_all_land_on_a_sunday() {
 async fn monthly_buckets_all_land_on_a_month_end() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     for (window, months) in [("6m", 7), ("12m", 13)] {
         let p = payload(&app, f.group, window).await;
@@ -428,14 +426,14 @@ async fn monthly_buckets_all_land_on_a_month_end() {
         assert_eq!(d.len(), months, "{window} should chart {months} buckets");
         for date in &d {
             assert_ne!(
-                (*date + 1.days()).month(),
+                (*date + Duration::days(1)).month(),
                 date.month(),
                 "{window} bucket {date} is not a month end"
             );
         }
         assert_eq!(
             d.last().unwrap().month(),
-            Zoned::now().date().month(),
+            Utc::now().date_naive().month(),
             "the current month must have a bucket"
         );
     }
@@ -445,14 +443,14 @@ async fn monthly_buckets_all_land_on_a_month_end() {
 async fn the_window_opens_on_a_whole_period() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     // A month window starts on the 1st and a week window on a Monday: that is
     // what makes one bar comparable with the next.
     let p = payload(&app, f.group, "12m").await;
     assert_eq!(starts(&p)[0].day(), 1);
     let p = payload(&app, f.group, "10w").await;
-    assert_eq!(starts(&p)[0].weekday(), Weekday::Monday);
+    assert_eq!(starts(&p)[0].weekday(), chrono::Weekday::Mon);
 }
 
 #[tokio::test]
@@ -462,7 +460,7 @@ async fn a_spend_on_the_first_day_of_the_window_is_not_dropped() {
         let f = fresh_fixture(&app).await;
         // Something recent, so the group has data and a payload to read the
         // window's own first day off.
-        spend_on(&app, &f, Zoned::now().date(), 1.0).await;
+        spend_on(&app, &f, Utc::now().date_naive(), 1.0).await;
         let start = starts(&payload(&app, f.group, window).await)[0];
 
         spend_on(&app, &f, start, 100.0).await;
@@ -478,7 +476,7 @@ async fn a_spend_on_the_first_day_of_the_window_is_not_dropped() {
 async fn a_spend_from_today_is_not_dropped() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 42.50).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 42.50).await;
 
     for window in ["30d", "10w", "6m", "12m"] {
         let total = matrix_total(&payload(&app, f.group, window).await);
@@ -494,10 +492,10 @@ async fn switching_the_plus_off_drops_the_period_we_are_in() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
 
-    let today = Zoned::now().date();
+    let today = Utc::now().date_naive();
     spend_on(&app, &f, today, 42.50).await;
     // Something in a period that has closed, so the payload is never empty.
-    spend_on(&app, &f, today - 40.days(), 10.0).await;
+    spend_on(&app, &f, today - Duration::days(40), 10.0).await;
 
     let with = payload_with(&app, f.group, "12m", "1").await;
     let without = payload_with(&app, f.group, "12m", "0").await;
@@ -515,10 +513,10 @@ async fn a_spend_before_the_window_is_excluded() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
 
-    let today = Zoned::now().date();
+    let today = Utc::now().date_naive();
     spend_on(&app, &f, today, 20.0).await;
     let start = starts(&payload(&app, f.group, "30d").await)[0];
-    spend_on(&app, &f, start - 1.days(), 999.0).await;
+    spend_on(&app, &f, start - Duration::days(1), 999.0).await;
 
     let total = matrix_total(&payload(&app, f.group, "30d").await);
     assert!(
@@ -531,7 +529,7 @@ async fn a_spend_before_the_window_is_excluded() {
 async fn every_bucket_carries_the_period_it_covers() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     for window in ["30d", "10w", "6m", "12m"] {
         let p = payload(&app, f.group, window).await;
@@ -539,7 +537,7 @@ async fn every_bucket_carries_the_period_it_covers() {
         let starts = starts(&p);
         assert_eq!(starts.len(), ends.len());
         assert_eq!(
-            p["windowStart"].as_str().unwrap().parse::<Date>().unwrap(),
+            NaiveDate::parse_from_str(p["windowStart"].as_str().unwrap(), "%Y-%m-%d").unwrap(),
             starts[0],
             "{window}: windowStart must be the first bucket's own start"
         );
@@ -547,7 +545,7 @@ async fn every_bucket_carries_the_period_it_covers() {
         for i in 0..ends.len() {
             assert!(starts[i] <= ends[i], "{window}: period {i} runs backwards");
             if i > 0 {
-                assert_eq!(starts[i], ends[i - 1] + 1.days());
+                assert_eq!(starts[i], ends[i - 1] + Duration::days(1));
             }
         }
     }
@@ -557,9 +555,9 @@ async fn every_bucket_carries_the_period_it_covers() {
 async fn only_the_period_we_are_in_weighs_less_than_a_whole_one() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
     // Also in a month that has closed, so the `+`-off payload is not empty.
-    spend_on(&app, &f, Zoned::now().date() - 40.days(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive() - Duration::days(40), 5.0).await;
 
     // The weights are what the charts divide by for a per-period average, so
     // a closed period must count as exactly one.
@@ -568,8 +566,14 @@ async fn only_the_period_we_are_in_weighs_less_than_a_whole_one() {
     assert_eq!(w.len(), dates(&p).len());
     assert!(w[..12].iter().all(|x| *x == 1.0), "closed months weigh 1");
 
-    let today = Zoned::now().date();
-    let days_in_month = today.last_of_month().day() as f64;
+    let today = Utc::now().date_naive();
+    let days_in_month = today
+        .with_day(1)
+        .unwrap()
+        .checked_add_months(chrono::Months::new(1))
+        .unwrap()
+        .signed_duration_since(today.with_day(1).unwrap())
+        .num_days() as f64;
     assert!(
         (w[12] - today.day() as f64 / days_in_month).abs() < 1e-9,
         "the running month should weigh the days gone by: {}",
@@ -585,7 +589,7 @@ async fn only_the_period_we_are_in_weighs_less_than_a_whole_one() {
 async fn the_payload_names_the_average_for_its_bucket() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     for (window, label) in [
         ("30d", "Daily average"),
@@ -603,7 +607,7 @@ async fn spending_is_negative_and_income_positive() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
 
-    let today = Zoned::now().date();
+    let today = Utc::now().date_naive();
     spend_on(&app, &f, today, 30.0).await;
 
     // A credit allocated to the same label: it is income, so it counts up.
@@ -613,7 +617,7 @@ async fn spending_is_negative_and_income_positive() {
          VALUES (?, 'bucket-credit', ?, 10.0, 'EUR', 'Refund', 'Probe') RETURNING id",
     )
     .bind(f.account)
-    .bind(today.strftime("%Y-%m-%d").to_string())
+    .bind(today.format("%Y-%m-%d").to_string())
     .fetch_one(&app.pool)
     .await
     .unwrap();
@@ -722,7 +726,7 @@ async fn the_breakdown_page_hands_its_script_the_whole_config() {
 async fn a_junk_window_charts_the_default_one() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     for junk in ["banana", "", "90d", "10W"] {
         let p = payload_with(&app, f.group, junk, "1").await;
@@ -730,7 +734,7 @@ async fn a_junk_window_charts_the_default_one() {
         // The default is ten whole weeks plus the running one.
         assert_eq!(d.len(), 11, "window={junk} did not fall back to 10w");
         for date in &d {
-            assert_eq!(date.weekday(), Weekday::Sunday, "window={junk}");
+            assert_eq!(date.weekday(), chrono::Weekday::Sun, "window={junk}");
         }
     }
 }
@@ -741,7 +745,7 @@ async fn a_junk_current_flag_still_answers_with_a_chart() {
     let f = fresh_fixture(&app).await;
     // In a week that has closed, so the payload is never empty even when the
     // running period is left out.
-    spend_on(&app, &f, Zoned::now().date() - 14.days(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive() - Duration::days(14), 5.0).await;
 
     for junk in ["banana", "", "2"] {
         let p = payload_with(&app, f.group, "10w", junk).await;
@@ -751,7 +755,7 @@ async fn a_junk_current_flag_still_answers_with_a_chart() {
         // whole weeks plus the one we are in.
         assert_eq!(d.len(), 11, "current={junk} charted the wrong buckets");
         for date in &d {
-            assert_eq!(date.weekday(), Weekday::Sunday, "current={junk}");
+            assert_eq!(date.weekday(), chrono::Weekday::Sun, "current={junk}");
         }
     }
 
@@ -766,7 +770,7 @@ async fn a_junk_current_flag_still_answers_with_a_chart() {
 async fn an_unnamed_current_flag_keeps_the_running_period() {
     let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
     let f = fresh_fixture(&app).await;
-    spend_on(&app, &f, Zoned::now().date(), 5.0).await;
+    spend_on(&app, &f, Utc::now().date_naive(), 5.0).await;
 
     // The page opens with the `+` on, so a request that does not mention the
     // flag at all must chart the period we are in — otherwise today's spending
@@ -806,12 +810,12 @@ async fn the_series_query_counts_both_of_its_own_end_days() {
         .await
         .unwrap();
 
-    let from = Date::new(2026, 3, 1).unwrap();
-    let to = Date::new(2026, 3, 31).unwrap();
-    spend_on(&app, &f, from - 1.days(), 1.0).await;
+    let from = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+    let to = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
+    spend_on(&app, &f, from - Duration::days(1), 1.0).await;
     spend_on(&app, &f, from, 10.0).await;
     spend_on(&app, &f, to, 20.0).await;
-    spend_on(&app, &f, to + 1.days(), 2.0).await;
+    spend_on(&app, &f, to + Duration::days(1), 2.0).await;
 
     let points = myapps_leanfin::services::expenses::get_expense_series(
         &app.pool,

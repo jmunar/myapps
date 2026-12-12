@@ -1,3 +1,4 @@
+use chrono::NaiveDateTime;
 use serde::Serialize;
 
 #[derive(sqlx::FromRow, Serialize)]
@@ -11,6 +12,6 @@ pub struct Transaction {
     pub description: String,
     pub counterparty: Option<String>,
     pub balance_after: Option<f64>,
-    pub created_at: String,
+    pub created_at: NaiveDateTime,
     pub snapshot_id: Option<i64>,
 }

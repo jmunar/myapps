@@ -347,7 +347,7 @@ whose session expired — logs without a `path`.
 | id            | INTEGER | PK, autoincrement         |
 | username       | TEXT    | UNIQUE, NOT NULL          |
 | password_hash  | TEXT    | Argon2 hash               |
-| created_at     | TEXT    | `YYYY-MM-DD HH:MM:SS` UTC, see below |
+| created_at     | TEXT    | ISO 8601                  |
 | last_active_at | TEXT    | Nullable, updated hourly by auth middleware |
 
 ### sessions (app login sessions)
@@ -356,15 +356,8 @@ whose session expired — logs without a `path`.
 |------------|---------|------------------------------|
 | token      | TEXT    | PK, random 256-bit hex       |
 | user_id    | INTEGER | FK → users                   |
-| expires_at | TEXT    | `YYYY-MM-DD HH:MM:SS` UTC    |
-| created_at | TEXT    | `YYYY-MM-DD HH:MM:SS` UTC    |
-
-Stored times are UTC strings in the format chrono's SQLite encoding wrote,
-`YYYY-MM-DD HH:MM:SS`, which sorts correctly as a string. `myapps_core::auth::now()`
-and `sqlite_timestamp()` produce them, and app code binds and compares `String`
-(a `sqlx::FromRow` field of type `chrono::DateTime` no longer decodes). Use
-`myapps_core::clock::{today, days_ago}` for dates, and jiff for anything else;
-do not add chrono back (RUSTSEC-2026-0543, unmaintained).
+| expires_at | TEXT    | ISO 8601                     |
+| created_at | TEXT    | ISO 8601                     |
 
 ### invites
 
