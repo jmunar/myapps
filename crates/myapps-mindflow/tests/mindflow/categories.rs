@@ -218,3 +218,40 @@ async fn category_names_are_escaped_in_the_option_dropdowns() {
         );
     }
 }
+
+#[tokio::test]
+async fn category_colour_must_be_hex() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_mindflow::MindFlowApp)]).await;
+    app.login_as("me", "me").await;
+
+    let response = app
+        .server
+        .post("/mindflow/categories/create")
+        .form(&serde_json::json!({"name": "Bad", "color": "red\" onclick=\"x"}))
+        .expect_failure()
+        .await;
+    assert_eq!(response.status_code(), 400);
+
+    app.server
+        .post("/mindflow/categories/create")
+        .form(&serde_json::json!({"name": "Good", "color": "#a1B2c3"}))
+        .expect_failure()
+        .await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM mindflow_categories")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    let response = app
+        .server
+        .post(&format!("/mindflow/categories/{id}/edit"))
+        .form(&serde_json::json!({"name": "Good", "color": "#12345"}))
+        .expect_failure()
+        .await;
+    assert_eq!(response.status_code(), 400);
+    let color: String = sqlx::query_scalar("SELECT color FROM mindflow_categories")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(color, "#a1B2c3");
+}

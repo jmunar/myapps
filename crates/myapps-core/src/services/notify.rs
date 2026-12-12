@@ -6,33 +6,28 @@ use web_push::{
 
 use crate::config::Config;
 
-/// Send a push notification to all subscribed browsers. Logs errors but does not fail.
-pub async fn send(pool: &SqlitePool, config: &Config, title: &str, body: &str) {
-    if let Err(e) = sqlx::query("INSERT INTO push_notifications (title, body) VALUES (?, ?)")
-        .bind(title)
-        .bind(body)
-        .execute(pool)
-        .await
-    {
-        tracing::warn!("Failed to persist push notification: {e}");
-    }
-
+/// Send a push notification to every browser `user_id` subscribed. Logs errors
+/// but does not fail. Only that user's devices: the message can carry bank
+/// names, balances and file names.
+pub async fn send(pool: &SqlitePool, config: &Config, user_id: i64, title: &str, body: &str) {
     let Some(private_key) = config.vapid_private_key.as_deref() else {
         tracing::debug!("VAPID not configured, skipping push notification");
         return;
     };
 
-    let subs: Vec<Subscription> =
-        match sqlx::query_as("SELECT endpoint, p256dh, auth FROM push_subscriptions")
-            .fetch_all(pool)
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Failed to query push subscriptions: {e}");
-                return;
-            }
-        };
+    let subs: Vec<Subscription> = match sqlx::query_as(
+        "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("Failed to query push subscriptions: {e}");
+            return;
+        }
+    };
 
     if subs.is_empty() {
         tracing::debug!("No push subscriptions, skipping notification");

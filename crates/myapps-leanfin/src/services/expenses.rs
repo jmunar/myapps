@@ -18,6 +18,8 @@ pub struct ExpensePoint {
 ///
 /// Allocations are stored unsigned, so the sign comes from the transaction
 /// they hang off: a spend counts negative and a refund or salary positive.
+/// Only EUR transactions are summed: nothing converts currencies, and adding
+/// dollars to euros would make every total wrong.
 pub async fn get_expense_series(
     pool: &SqlitePool,
     user_id: i64,
@@ -38,6 +40,7 @@ pub async fn get_expense_series(
            JOIN leanfin_labels l ON al.label_id = l.id
            JOIN leanfin_accounts a ON t.account_id = a.id
            WHERE a.user_id = ?
+             AND t.currency = 'EUR'
              AND l.id IN ({placeholders})
              AND t.date >= ?
              AND t.date <= ?

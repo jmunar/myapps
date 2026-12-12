@@ -3,7 +3,7 @@ use myapps_notes::NotesApp;
 use yrs::sync::{Message as SyncWrapper, SyncMessage};
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
-use yrs::{Doc, GetString, StateVector, Text, Transact, Update};
+use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
 async fn app() -> myapps_test_harness::TestApp {
     myapps_test_harness::spawn_app(vec![Box::new(NotesApp::new())]).await
@@ -270,7 +270,7 @@ async fn idle_eviction_compacts_update_log_into_one_snapshot() {
     sync::acquire_room(&rooms, &app.pool, uuid, note_id)
         .await
         .unwrap();
-    sync::evict_idle_rooms(&rooms, &app.pool, 0).await.unwrap();
+    sync::evict_idle_rooms(&rooms, &app.pool, 0).await;
 
     let (after,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM notes_note_updates WHERE note_id = ?")
@@ -300,6 +300,66 @@ async fn idle_eviction_compacts_update_log_into_one_snapshot() {
 
     // And the room is gone from the registry.
     assert!(rooms.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn idle_eviction_drops_room_of_deleted_note_and_still_compacts_others() {
+    use myapps_notes::sync;
+
+    let app = app().await;
+    app.login_as("test", "pass").await;
+
+    let mut ids = Vec::new();
+    for uuid in [
+        "44444444444444444444444444444444",
+        "55555555555555555555555555555555",
+    ] {
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO notes_notes (user_id, client_uuid, title, body) VALUES (1, ?, 'N', '') RETURNING id",
+        )
+        .bind(uuid)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            sqlx::query("INSERT INTO notes_note_updates (note_id, update_blob) VALUES (?, ?)")
+                .bind(id)
+                .bind(
+                    Doc::new()
+                        .transact()
+                        .encode_state_as_update_v1(&StateVector::default()),
+                )
+                .execute(&app.pool)
+                .await
+                .unwrap();
+        }
+        ids.push((uuid, id));
+    }
+
+    let rooms = sync::new_rooms();
+    for (uuid, id) in &ids {
+        sync::acquire_room(&rooms, &app.pool, uuid, *id)
+            .await
+            .unwrap();
+    }
+    // The first note goes away while its room is still in memory: its
+    // snapshot INSERT now fails the foreign key.
+    sqlx::query("DELETE FROM notes_notes WHERE id = ?")
+        .bind(ids[0].1)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    sync::evict_idle_rooms(&rooms, &app.pool, 0).await;
+
+    assert!(rooms.read().await.is_empty(), "both rooms must be evicted");
+    let (left,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM notes_note_updates WHERE note_id = ?")
+            .bind(ids[1].1)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 1, "the surviving note is still compacted");
 }
 
 #[tokio::test]

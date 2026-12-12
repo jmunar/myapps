@@ -328,13 +328,13 @@
           fd.append('audio', new Blob(chunks, { type: 'audio/webm' }));
           const r = await fetch(url, { method: 'POST', body: fd });
           const text = await r.text();
-          if (text && !text.startsWith('Error:')) {
+          if (!r.ok) {
+            window.alert(text || r.status + ' ' + r.statusText);
+          } else if (text) {
             editor.commands.insertContent(text);
-          } else {
-            console.error('dictate failed:', text);
           }
         } catch (e) {
-          console.error('dictate request failed:', e);
+          window.alert(String(e));
         } finally {
           btn.textContent = idleLabel;
           btn.disabled = false;

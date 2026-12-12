@@ -262,9 +262,7 @@ pub fn spawn_eviction_task(rooms: Rooms, pool: SqlitePool) {
         interval.tick().await; // skip the immediate first tick
         loop {
             interval.tick().await;
-            if let Err(e) = evict_idle_rooms(&rooms, &pool, IDLE_EVICTION_THRESHOLD_SECS).await {
-                tracing::warn!("notes eviction task error: {e:#}");
-            }
+            evict_idle_rooms(&rooms, &pool, IDLE_EVICTION_THRESHOLD_SECS).await;
         }
     });
 }
@@ -274,11 +272,7 @@ pub fn spawn_eviction_task(rooms: Rooms, pool: SqlitePool) {
 /// replace all rows in `notes_note_updates` for that note with the snapshot,
 /// and remove the room from the registry. Holds the registry write-lock for
 /// the duration, which keeps `acquire_room` from racing with the SQL replace.
-pub async fn evict_idle_rooms(
-    rooms: &Rooms,
-    pool: &SqlitePool,
-    idle_threshold_secs: i64,
-) -> anyhow::Result<()> {
+pub async fn evict_idle_rooms(rooms: &Rooms, pool: &SqlitePool, idle_threshold_secs: i64) {
     let now = now_secs();
     let mut w = rooms.write().await;
     let to_evict: Vec<(String, Arc<Room>)> = w
@@ -290,23 +284,36 @@ pub async fn evict_idle_rooms(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
+    // Each room is removed whether or not its snapshot lands: a room whose
+    // note was deleted fails the INSERT's foreign key, and keeping it would
+    // fail every later pass too. Nothing is lost — every update was already
+    // persisted on arrival; the snapshot only compacts them.
     for (uuid, room) in to_evict {
-        let snapshot = room
-            .doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        let mut tx = pool.begin().await?;
-        sqlx::query("DELETE FROM notes_note_updates WHERE note_id = ?")
-            .bind(room.note_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO notes_note_updates (note_id, update_blob) VALUES (?, ?)")
-            .bind(room.note_id)
-            .bind(&snapshot)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        if let Err(e) = snapshot_room(&room, pool).await {
+            tracing::warn!(
+                "notes eviction: dropping room for note {}: {e:#}",
+                room.note_id
+            );
+        }
         w.remove(&uuid);
     }
+}
+
+async fn snapshot_room(room: &Room, pool: &SqlitePool) -> anyhow::Result<()> {
+    let snapshot = room
+        .doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM notes_note_updates WHERE note_id = ?")
+        .bind(room.note_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO notes_note_updates (note_id, update_blob) VALUES (?, ?)")
+        .bind(room.note_id)
+        .bind(&snapshot)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }

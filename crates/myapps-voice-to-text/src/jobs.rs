@@ -1,6 +1,8 @@
-use axum::extract::{Multipart, Path};
+use axum::extract::multipart::Field;
+use axum::extract::{DefaultBodyLimit, Multipart, Path};
 use axum::{Extension, Router, response::Html, routing::get, routing::post};
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
+use tokio::io::AsyncWriteExt;
 
 /// Browser-side recorder for the new-job page. Kept in its own file so the
 /// Rust side never has to brace-escape JavaScript.
@@ -8,6 +10,7 @@ const RECORDER_JS: &str = include_str!("../static/recorder.js");
 
 use super::dashboard::voice_nav;
 use myapps_core::auth::UserId;
+use myapps_core::components::html_escape;
 use myapps_core::i18n::Lang;
 use myapps_core::layout::render_page;
 use myapps_core::routes::AppState;
@@ -15,12 +18,19 @@ use myapps_core::routes::AppState;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/new", get(new_form))
-        .route("/upload", post(upload))
+        .route(
+            "/upload",
+            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
         .route("/jobs/list", get(jobs_list_partial))
         .route("/jobs/{job_id}", get(job_detail))
         .route("/jobs/{job_id}/delete", post(delete_job))
         .route("/jobs/{job_id}/retry", post(retry_job))
 }
+
+/// Largest audio upload accepted: a couple of hours of compressed audio. The
+/// body streams to disk, so this bounds disk use, not memory.
+const MAX_UPLOAD_BYTES: usize = 500 * 1024 * 1024;
 
 /// Upload directory relative to working dir.
 fn upload_dir() -> PathBuf {
@@ -132,42 +142,53 @@ async fn upload(
         .cloned()
         .unwrap_or_else(|| "base".to_string());
 
-    let mut audio_data: Option<(String, Vec<u8>)> = None;
     let mut model = default_model;
+    let mut stored: Option<(String, PathBuf)> = None;
+    let error = |msg: String, stored: Option<(String, PathBuf)>| async move {
+        if let Some((_, path)) = stored {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        Html(format!(r#"<p class="error">{}</p>"#, html_escape(&msg)))
+    };
 
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-        if name == "model" {
-            if let Ok(val) = field.text().await
-                && available.contains(&val)
-            {
-                model = val;
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(e) => return error(format!("Upload failed: {}", e.body_text()), stored).await,
+        };
+        match field.name() {
+            Some("model") => {
+                if let Ok(val) = field.text().await
+                    && available.contains(&val)
+                {
+                    model = val;
+                }
             }
-        } else if name == "audio" {
-            let filename = field.file_name().unwrap_or("upload.wav").to_string();
-            if let Ok(bytes) = field.bytes().await {
-                audio_data = Some((filename, bytes.to_vec()));
+            Some("audio") if stored.is_none() => {
+                let filename = field.file_name().unwrap_or("upload.wav").to_string();
+                // The extension is user input that lands in a path: keep it short and plain.
+                let ext = filename
+                    .rsplit_once('.')
+                    .map(|(_, e)| e)
+                    .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .unwrap_or("wav");
+                let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+                let written = stream_to_file(&path, &mut field).await;
+                let file = Some((filename, path));
+                match written {
+                    Ok(0) => return error("Empty audio file.".into(), file).await,
+                    Ok(_) => stored = file,
+                    Err(e) => return error(format!("Upload failed: {e}"), file).await,
+                }
             }
+            _ => {}
         }
     }
 
-    let Some((original_filename, bytes)) = audio_data else {
+    let Some((original_filename, stored_path)) = stored else {
         return Html(r#"<p class="error">No audio file provided.</p>"#.to_string());
     };
-
-    if bytes.is_empty() {
-        return Html(r#"<p class="error">Empty audio file.</p>"#.to_string());
-    }
-
-    // Save file with a unique name
-    let file_id = uuid::Uuid::new_v4();
-    let ext = original_filename.rsplit('.').next().unwrap_or("wav");
-    let stored_name = format!("{file_id}.{ext}");
-    let stored_path = dir.join(&stored_name);
-
-    if let Err(e) = tokio::fs::write(&stored_path, &bytes).await {
-        return Html(format!(r#"<p class="error">Failed to save file: {e}</p>"#));
-    }
 
     // Create job row
     let result = sqlx::query(
@@ -183,12 +204,32 @@ async fn upload(
 
     match result {
         Ok(_) => Html(format!(
-            r#"<p class="success">Queued <strong>{original_filename}</strong> for transcription (model: {model}).
+            r#"<p class="success">Queued <strong>{filename}</strong> for transcription (model: {model}).
                <a href="{base}/voice">{view_jobs}</a></p>"#,
+            filename = html_escape(&original_filename),
             view_jobs = t.detail_view_jobs,
         )),
-        Err(e) => Html(format!(r#"<p class="error">Database error: {e}</p>"#)),
+        Err(e) => {
+            error(
+                format!("Database error: {e}"),
+                Some((original_filename, stored_path)),
+            )
+            .await
+        }
     }
+}
+
+/// Write one multipart field to `path` a chunk at a time, so an upload never
+/// sits in memory whole. Returns the bytes written.
+async fn stream_to_file(path: &FsPath, field: &mut Field<'_>) -> anyhow::Result<u64> {
+    let mut file = tokio::io::BufWriter::new(tokio::fs::File::create(path).await?);
+    let mut written = 0u64;
+    while let Some(chunk) = field.chunk().await? {
+        written += chunk.len() as u64;
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok(written)
 }
 
 /// HTMX partial: refreshes the job list tbody for auto-polling.
@@ -240,7 +281,7 @@ fn render_job_row(j: &JobRow, base: &str, lang: Lang) -> String {
             <td>{completed}</td>
             <td class="voice-actions">{detail_link}{delete_btn}</td>
         </tr>"##,
-        filename = j.original_filename,
+        filename = html_escape(&j.original_filename),
         status = j.status,
         model = j.model_used,
         created = j.created_at,
@@ -248,8 +289,9 @@ fn render_job_row(j: &JobRow, base: &str, lang: Lang) -> String {
     )
 }
 
-/// Shared helper: fetch jobs and render tbody rows.
-async fn render_jobs_tbody(
+/// Fetch the user's jobs and render the tbody rows. Shared by the dashboard
+/// page and the HTMX partial; empty when there are no jobs.
+pub(crate) async fn render_jobs_tbody(
     pool: &sqlx::SqlitePool,
     base: &str,
     user_id: UserId,
@@ -330,13 +372,14 @@ async fn job_detail(
                 <label>{label}</label>
                 <div class="voice-transcription">{text}</div>
             </div>"#,
+            text = html_escape(text),
             label = t.detail_transcription,
         ),
         None => String::new(),
     };
 
     let error_html = match &j.error_message {
-        Some(msg) => format!(r#"<p class="error">{msg}</p>"#),
+        Some(msg) => format!(r#"<p class="error">{}</p>"#, html_escape(msg)),
         None => String::new(),
     };
 
@@ -410,7 +453,7 @@ async fn job_detail(
         id = j.id,
         back = t.detail_back,
         file_label = t.detail_file,
-        filename = j.original_filename,
+        filename = html_escape(&j.original_filename),
         status_label = t.detail_status,
         status = j.status,
         model_label = t.detail_model,
@@ -446,7 +489,23 @@ async fn delete_job(
             .await
             .unwrap_or(None);
 
-    if let Some((audio_path,)) = &path {
+    // A retried job reuses the original's audio, so the file goes only with
+    // the last row that names it.
+    let shared: (i64,) = match &path {
+        Some((audio_path,)) => sqlx::query_as(
+            "SELECT COUNT(*) FROM voice_to_text_jobs WHERE audio_path = ? AND id != ?",
+        )
+        .bind(audio_path)
+        .bind(job_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or((1,)),
+        None => (0,),
+    };
+
+    if let Some((audio_path,)) = &path
+        && shared.0 == 0
+    {
         let _ = tokio::fs::remove_file(audio_path).await;
         // Also remove the converted WAV if it exists
         let wav = std::path::Path::new(audio_path).with_extension("16k.wav");

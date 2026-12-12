@@ -11,8 +11,14 @@ pub async fn capture_thought(
     category_id: Option<i64>,
     parent_thought_id: Option<i64>,
 ) -> Result<(), sqlx::Error> {
+    // A category or parent the user does not own resolves to NULL, so the
+    // thought still lands (in the inbox) but never links into someone else's.
     sqlx::query(
-        "INSERT INTO mindflow_thoughts (user_id, category_id, parent_thought_id, content) VALUES (?, ?, ?, ?)",
+        r#"INSERT INTO mindflow_thoughts (user_id, category_id, parent_thought_id, content)
+           VALUES (?1,
+                   (SELECT id FROM mindflow_categories WHERE id = ?2 AND user_id = ?1),
+                   (SELECT id FROM mindflow_thoughts WHERE id = ?3 AND user_id = ?1),
+                   ?4)"#,
     )
     .bind(user_id)
     .bind(category_id)

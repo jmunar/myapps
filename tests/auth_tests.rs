@@ -498,6 +498,45 @@ async fn invite_token_cannot_be_reused() {
     assert!(!body.contains(r#"name="confirm_password""#));
 }
 
+#[tokio::test]
+async fn invite_claim_succeeds_only_once_when_raced() {
+    let app = harness::spawn_app().await;
+    let token = myapps_core::auth::create_invite(&app.pool).await.unwrap();
+
+    let (a, b) = tokio::join!(
+        myapps_core::auth::claim_invite(&app.pool, &token),
+        myapps_core::auth::claim_invite(&app.pool, &token),
+    );
+    assert_eq!(
+        [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+        1,
+        "exactly one claim must win"
+    );
+}
+
+#[tokio::test]
+async fn invite_stays_usable_when_username_is_taken() {
+    let app = harness::spawn_app().await;
+    myapps_core::auth::create_user(&app.pool, "taken", "pw")
+        .await
+        .unwrap();
+    let token = myapps_core::auth::create_invite(&app.pool).await.unwrap();
+
+    let response = app
+        .server
+        .post(&format!("/invite/{token}"))
+        .form(&serde_json::json!({
+            "username": "taken",
+            "password": "pw",
+            "confirm_password": "pw",
+        }))
+        .await;
+    assert!(response.text().contains(r#"name="confirm_password""#));
+
+    let page = app.server.get(&format!("/invite/{token}")).await;
+    assert!(page.text().contains(r#"name="confirm_password""#));
+}
+
 // --- Stylesheet link tests (BUG-54) ---
 
 #[tokio::test]

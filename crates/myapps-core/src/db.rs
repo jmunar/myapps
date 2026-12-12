@@ -186,22 +186,22 @@ unsafe extern "C" fn authorizer_callback(
 }
 
 /// Install a table-prefix authorizer on a raw SQLite connection.
+///
+/// `ctx` is leaked once per pool by `init_scoped` and shared by every
+/// connection the pool opens. sqlx closes and reopens pooled connections
+/// (idle timeout, max lifetime), so leaking one per connection grew forever.
 async fn install_authorizer(
     conn: &mut sqlx::sqlite::SqliteConnection,
-    ctx: AuthorizerCtx,
+    ctx: &'static AuthorizerCtx,
 ) -> Result<(), sqlx::Error> {
     let mut handle = conn.lock_handle().await?;
     let raw = handle.as_raw_handle().as_ptr();
-
-    // Leak the context so it lives as long as the connection. One small struct
-    // per pooled connection (~8 total) — negligible.
-    let ctx_ptr = Box::into_raw(Box::new(ctx));
 
     unsafe {
         libsqlite3_sys::sqlite3_set_authorizer(
             raw,
             Some(authorizer_callback),
-            ctx_ptr as *mut c_void,
+            ctx as *const AuthorizerCtx as *mut c_void,
         );
     }
 
@@ -220,8 +220,10 @@ pub async fn init_scoped(
     allowed_prefix: &str,
     other_prefixes: &[&str],
 ) -> Result<SqlitePool, sqlx::Error> {
-    let own = format!("{allowed_prefix}_");
-    let others: Vec<String> = other_prefixes.iter().map(|p| format!("{p}_")).collect();
+    let ctx: &'static AuthorizerCtx = Box::leak(Box::new(AuthorizerCtx {
+        own_prefix: format!("{allowed_prefix}_"),
+        other_prefixes: other_prefixes.iter().map(|p| format!("{p}_")).collect(),
+    }));
 
     let options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
@@ -230,15 +232,7 @@ pub async fn init_scoped(
 
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
-        .after_connect({
-            move |conn, _meta| {
-                let ctx = AuthorizerCtx {
-                    own_prefix: own.clone(),
-                    other_prefixes: others.clone(),
-                };
-                Box::pin(async move { install_authorizer(conn, ctx).await })
-            }
-        })
+        .after_connect(move |conn, _meta| Box::pin(install_authorizer(conn, ctx)))
         .connect_with(options)
         .await?;
 

@@ -1,6 +1,7 @@
 use axum::{
     Extension, Form, Router,
     extract::Path,
+    http::StatusCode,
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
 };
@@ -8,6 +9,7 @@ use serde::Deserialize;
 
 use super::mindflow_nav;
 use myapps_core::auth::UserId;
+use myapps_core::components::html_escape;
 use myapps_core::i18n::Lang;
 use myapps_core::layout::render_page;
 use myapps_core::routes::AppState;
@@ -117,7 +119,7 @@ async fn detail(
                   c.name AS category_name, c.color AS category_color,
                   t.created_at
            FROM mindflow_thoughts t
-           LEFT JOIN mindflow_categories c ON t.category_id = c.id
+           LEFT JOIN mindflow_categories c ON t.category_id = c.id AND c.user_id = t.user_id
            WHERE t.id = ? AND t.user_id = ?"#,
     )
     .bind(id)
@@ -142,9 +144,10 @@ async fn detail(
     });
 
     let actions: Vec<ActionRow> = sqlx::query_as(
-        "SELECT id, title, due_date, priority, status FROM mindflow_actions WHERE thought_id = ? ORDER BY status ASC, priority DESC",
+        "SELECT id, title, due_date, priority, status FROM mindflow_actions WHERE thought_id = ? AND user_id = ? ORDER BY status ASC, priority DESC",
     )
     .bind(id)
+    .bind(user_id.0)
     .fetch_all(&state.pool)
     .await
     .unwrap_or_else(|e| {
@@ -173,12 +176,14 @@ async fn detail(
                SELECT t.id, t.parent_thought_id, t.content, t.created_at, tree.depth + 1
                FROM mindflow_thoughts t
                JOIN tree ON t.parent_thought_id = tree.id
+               WHERE t.user_id = ?
            )
            SELECT id, parent_thought_id, content, created_at, depth
            FROM tree
            ORDER BY depth ASC, created_at ASC"#,
     )
     .bind(id)
+    .bind(user_id.0)
     .bind(user_id.0)
     .fetch_all(&state.pool)
     .await
@@ -189,9 +194,11 @@ async fn detail(
 
     // Category badge
     let cat_badge = match (&th.category_name, &th.category_color) {
-        (Some(name), Some(color)) => {
-            format!(r#"<span class="label-badge" style="--label-color:{color}">{name}</span>"#)
-        }
+        (Some(name), Some(color)) => format!(
+            r#"<span class="label-badge" style="--label-color:{}">{}</span>"#,
+            html_escape(color),
+            html_escape(name)
+        ),
         _ => format!(
             r#"<span class="label-badge" style="--label-color:#9E9E9E">{}</span>"#,
             t.thought_inbox_badge
@@ -226,7 +233,7 @@ async fn detail(
         cat_options.push_str(&format!(
             r#"<option value="{id}"{selected}>{name}</option>"#,
             id = c.id,
-            name = c.name,
+            name = html_escape(&c.name),
         ));
     }
 
@@ -238,7 +245,7 @@ async fn detail(
                 <div class="comment-content">{content}</div>
                 <div class="comment-meta text-sm text-secondary">{created_at}</div>
             </div>"#,
-            content = c.content,
+            content = html_escape(&c.content),
             created_at = c.created_at,
         ));
     }
@@ -252,7 +259,7 @@ async fn detail(
             ""
         };
         let check = if a.status == "done" { "checked" } else { "" };
-        let due = a.due_date.as_deref().unwrap_or("");
+        let due = html_escape(a.due_date.as_deref().unwrap_or(""));
         let priority_class = match a.priority.as_str() {
             "high" => "priority-high",
             "low" => "priority-low",
@@ -268,8 +275,8 @@ async fn detail(
                 {due_display}
             </div>"##,
             id = a.id,
-            title = a.title,
-            priority = a.priority,
+            title = html_escape(&a.title),
+            priority = html_escape(&a.priority),
             due_display = if due.is_empty() {
                 String::new()
             } else {
@@ -377,7 +384,7 @@ async fn detail(
                 </form>
             </div>
         </div>"##,
-        content = th.content,
+        content = html_escape(&th.content),
         created_at = th.created_at,
     );
 
@@ -412,7 +419,7 @@ fn build_tree_html(descendants: &[DescendantThought], parent_id: i64, base: &str
                 {subtree}
             </li>"##,
             id = child.id,
-            content = child.content,
+            content = html_escape(&child.content),
             created_at = child.created_at,
         ));
     }
@@ -433,7 +440,7 @@ async fn add_comment(
     Extension(lang): Extension<Lang>,
     Path(id): Path<i64>,
     Form(form): Form<CommentForm>,
-) -> Html<String> {
+) -> Result<Html<String>, StatusCode> {
     let base = &state.config.base_path;
     let t = super::i18n::t(lang);
 
@@ -447,14 +454,15 @@ async fn add_comment(
     .await
     .unwrap_or(false);
 
-    if owns {
-        sqlx::query("INSERT INTO mindflow_comments (thought_id, content) VALUES (?, ?)")
-            .bind(id)
-            .bind(&form.content)
-            .execute(&state.pool)
-            .await
-            .ok();
+    if !owns {
+        return Err(StatusCode::NOT_FOUND);
     }
+    sqlx::query("INSERT INTO mindflow_comments (thought_id, content) VALUES (?, ?)")
+        .bind(id)
+        .bind(&form.content)
+        .execute(&state.pool)
+        .await
+        .ok();
 
     // Re-render comment list
     let comments: Vec<CommentRow> = sqlx::query_as(
@@ -475,7 +483,8 @@ async fn add_comment(
                 <div class="comment-content">{}</div>
                 <div class="comment-meta text-sm text-secondary">{}</div>
             </div>"#,
-            c.content, c.created_at,
+            html_escape(&c.content),
+            c.created_at,
         ));
     }
 
@@ -491,7 +500,7 @@ async fn add_comment(
         t.thought_add_comment, t.thought_add_btn,
     ));
 
-    Html(html)
+    Ok(Html(html))
 }
 
 // -- Archive/unarchive thought ───────────────────────────────
@@ -536,7 +545,10 @@ async fn recategorize(
     let category_id: Option<i64> = form.category_id.as_deref().and_then(|s| s.parse().ok());
 
     sqlx::query(
-        "UPDATE mindflow_thoughts SET category_id = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+        r#"UPDATE mindflow_thoughts SET category_id = ?1, updated_at = datetime('now')
+           WHERE id = ?2 AND user_id = ?3
+             AND (?1 IS NULL OR EXISTS(
+                 SELECT 1 FROM mindflow_categories WHERE id = ?1 AND user_id = ?3))"#,
     )
     .bind(category_id)
     .bind(id)
@@ -562,13 +574,18 @@ async fn create_action(
     Extension(user_id): Extension<UserId>,
     Path(thought_id): Path<i64>,
     Form(form): Form<ActionForm>,
-) -> impl IntoResponse {
+) -> Result<Redirect, StatusCode> {
     let base = &state.config.base_path;
     let priority = form.priority.as_deref().unwrap_or("medium");
+    if !matches!(priority, "low" | "medium" | "high") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let due_date = form.due_date.as_deref().filter(|s| !s.is_empty());
 
-    sqlx::query(
-        "INSERT INTO mindflow_actions (thought_id, user_id, title, priority, due_date) VALUES (?, ?, ?, ?, ?)",
+    let inserted = sqlx::query(
+        r#"INSERT INTO mindflow_actions (thought_id, user_id, title, priority, due_date)
+           SELECT ?1, ?2, ?3, ?4, ?5
+           WHERE EXISTS(SELECT 1 FROM mindflow_thoughts WHERE id = ?1 AND user_id = ?2)"#,
     )
     .bind(thought_id)
     .bind(user_id.0)
@@ -577,9 +594,17 @@ async fn create_action(
     .bind(due_date)
     .execute(&state.pool)
     .await
-    .ok();
+    .map_err(|e| {
+        tracing::error!("Failed to create action: {e:#}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if inserted.rows_affected() == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
 
-    Redirect::to(&format!("{base}/mindflow/thoughts/{thought_id}"))
+    Ok(Redirect::to(&format!(
+        "{base}/mindflow/thoughts/{thought_id}"
+    )))
 }
 
 // -- Create sub-thought (nested under parent) ────────────────

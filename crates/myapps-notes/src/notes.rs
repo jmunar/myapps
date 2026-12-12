@@ -1,6 +1,6 @@
 use axum::{
     Extension, Form, Router,
-    extract::Path,
+    extract::{DefaultBodyLimit, Path},
     http::StatusCode,
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
@@ -22,7 +22,11 @@ pub fn routes() -> Router<AppState> {
         .route("/{id}/denorm", post(denorm))
         .route("/{id}/delete", post(delete))
         .route("/{id}/toggle-pin", post(toggle_pin))
-        .route("/{id}/dictate", post(dictate))
+        // A few minutes of webm; the clip is buffered whole (see handle_dictation).
+        .route(
+            "/{id}/dictate",
+            post(dictate).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
 }
 
 #[derive(sqlx::FromRow)]
@@ -72,8 +76,8 @@ async fn list(
             .take(1)
             .map(|l| {
                 let s = l.trim();
-                if s.len() > 120 {
-                    format!("{}…", &s[..120])
+                if s.chars().count() > 120 {
+                    format!("{}…", s.chars().take(120).collect::<String>())
                 } else {
                     s.to_string()
                 }
@@ -229,9 +233,9 @@ async fn edit(
         &format!(
             "Notes — {}",
             if note.title.is_empty() {
-                t.untitled
+                t.untitled.to_string()
             } else {
-                &note.title
+                html_escape(&note.title)
             }
         ),
         &notes_nav(base, "edit", lang),
@@ -302,14 +306,17 @@ async fn toggle_pin(
 
 async fn dictate(
     state: axum::extract::State<AppState>,
-    Extension(user_id): Extension<UserId>,
-    Path(id): Path<i64>,
     multipart: axum::extract::Multipart,
 ) -> impl IntoResponse {
-    let _ = (user_id, id);
     match handle_dictation(&state, multipart).await {
-        Ok(text) => Html(text),
-        Err(e) => Html(format!("Error: {e}")),
+        Ok(text) => (StatusCode::OK, text),
+        Err(e) => {
+            tracing::warn!("notes dictation failed: {e:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Dictation failed: {e}"),
+            )
+        }
     }
 }
 
@@ -317,8 +324,6 @@ async fn handle_dictation(
     state: &axum::extract::State<AppState>,
     mut multipart: axum::extract::Multipart,
 ) -> anyhow::Result<String> {
-    use std::io::Write;
-
     let mut audio_data = None;
     while let Some(field) = multipart.next_field().await? {
         if field.name() == Some("audio") {
@@ -331,15 +336,18 @@ async fn handle_dictation(
     let tmp_dir = std::path::PathBuf::from("data/notes_tmp");
     std::fs::create_dir_all(&tmp_dir)?;
     let input_path = tmp_dir.join(format!("dictate-{}.webm", uuid::Uuid::new_v4()));
-    let mut f = std::fs::File::create(&input_path)?;
-    f.write_all(&data)?;
-    drop(f);
+    // convert_to_wav writes next to the input with this extension.
+    let wav_path = input_path.with_extension("16k.wav");
 
-    let wav_path = myapps_core::services::whisper::convert_to_wav(&input_path).await?;
-    let text = myapps_core::services::whisper::transcribe(&state.config, &wav_path, "base").await?;
+    let result = async {
+        std::fs::write(&input_path, &data)?;
+        drop(data);
+        myapps_core::services::whisper::convert_to_wav(&input_path).await?;
+        myapps_core::services::whisper::transcribe(&state.config, &wav_path, "base").await
+    }
+    .await;
 
     let _ = std::fs::remove_file(&input_path);
     let _ = std::fs::remove_file(&wav_path);
-
-    Ok(text)
+    result
 }

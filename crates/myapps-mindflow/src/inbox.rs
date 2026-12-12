@@ -3,7 +3,6 @@ use axum::{
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
 };
-use serde::Deserialize;
 
 use super::mindflow_nav;
 use myapps_core::auth::UserId;
@@ -84,7 +83,7 @@ async fn list(
                 <span class="text-sm text-secondary">{created_at}</span>
             </div>"##,
             id = th.id,
-            content = th.content,
+            content = html_escape(&th.content),
             created_at = th.created_at,
         ));
     }
@@ -134,38 +133,42 @@ async fn list(
     ))
 }
 
-#[derive(Deserialize)]
-struct BulkRecategorizeForm {
-    category_id: i64,
-    thought_ids: Option<String>,
-}
-
+/// The checkboxes post one `thought_ids` pair per ticked thought, which a
+/// struct field cannot collect, so the form is read as raw pairs.
 async fn bulk_recategorize(
     state: axum::extract::State<AppState>,
     Extension(user_id): Extension<UserId>,
-    Form(form): Form<BulkRecategorizeForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> impl IntoResponse {
     let base = &state.config.base_path;
 
-    // Parse thought IDs (may be comma-separated or multiple form values)
-    let ids: Vec<i64> = form
-        .thought_ids
-        .as_deref()
-        .unwrap_or("")
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
+    let field = |name: &'static str| {
+        pairs
+            .iter()
+            .filter(move |(k, _)| k == name)
+            .filter_map(|(_, v)| v.parse::<i64>().ok())
+    };
+    let category_id = field("category_id").next();
+    let ids: Vec<i64> = field("thought_ids").collect();
 
-    if !ids.is_empty() {
+    if let (Some(category_id), false) = (category_id, ids.is_empty()) {
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "UPDATE mindflow_thoughts SET category_id = ?, updated_at = datetime('now') WHERE id IN ({placeholders}) AND user_id = ?"
+            "UPDATE mindflow_thoughts SET category_id = ?, updated_at = datetime('now') \
+             WHERE id IN ({placeholders}) AND user_id = ? \
+               AND EXISTS(SELECT 1 FROM mindflow_categories WHERE id = ? AND user_id = ?)"
         );
-        let mut query = sqlx::query(&sql).bind(form.category_id);
+        let mut query = sqlx::query(&sql).bind(category_id);
         for id in &ids {
             query = query.bind(id);
         }
-        query.bind(user_id.0).execute(&state.pool).await.ok();
+        query
+            .bind(user_id.0)
+            .bind(category_id)
+            .bind(user_id.0)
+            .execute(&state.pool)
+            .await
+            .ok();
     }
 
     Redirect::to(&format!("{base}/mindflow/inbox"))

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Duration, Local, NaiveDate};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 
@@ -18,11 +18,13 @@ pub fn timestamp_for_balance_type(balance_type: &str, reference_date: Option<&st
             let date = reference_date.unwrap_or_else(|| {
                 // Leak is fine for a short-lived string; avoids lifetime issues.
                 // In practice reference_date is almost always Some.
-                Box::leak(Utc::now().format("%Y-%m-%d").to_string().into_boxed_str())
+                Box::leak(Local::now().format("%Y-%m-%d").to_string().into_boxed_str())
             });
             format!("{date}T23:59:59Z")
         }
-        _ => Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        // Local time with its offset, so the date prefix (which becomes the
+        // snapshot's `date`) is the bank's day, not UTC's.
+        _ => Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
     }
 }
 
@@ -76,7 +78,7 @@ pub async fn check_reconciliation(
         return Ok(None);
     }
 
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today = Local::now().format("%Y-%m-%d").to_string();
 
     let prev: Option<PrevBalance> = sqlx::query_as(
         r#"SELECT date, balance FROM leanfin_balance_snapshots
@@ -125,7 +127,7 @@ pub async fn check_reconciliation(
             diff,
         );
         tracing::warn!("{msg}");
-        myapps_core::services::notify::send(pool, config, "LeanFin", &msg).await;
+        myapps_core::services::notify::send(pool, config, account.user_id, "LeanFin", &msg).await;
         return Ok(Some(msg));
     }
 
@@ -139,8 +141,8 @@ pub fn fill_balance_gaps(series: &[BalancePoint], days: i64) -> Vec<BalancePoint
         return Vec::new();
     }
 
-    let cutoff = (Utc::now() - Duration::days(days)).naive_utc().date();
-    let today = Utc::now().naive_utc().date();
+    let today = Local::now().date_naive();
+    let cutoff = today - Duration::days(days);
 
     let mut point_map: HashMap<NaiveDate, &BalancePoint> = HashMap::new();
     for p in series {
@@ -199,10 +201,9 @@ pub async fn get_balance_series(
     account_id: i64,
     days: i64,
 ) -> Result<Vec<BalancePoint>> {
-    let cutoff = (Utc::now() - Duration::days(days))
-        .format("%Y-%m-%d")
-        .to_string();
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today_date = Local::now().date_naive();
+    let cutoff_date = today_date - Duration::days(days);
+    let cutoff = cutoff_date.format("%Y-%m-%d").to_string();
 
     let account_type: String =
         sqlx::query_scalar("SELECT account_type FROM leanfin_accounts WHERE id = ?")
@@ -270,9 +271,6 @@ pub async fn get_balance_series(
         return Ok(Vec::new());
     }
 
-    let cutoff_date = NaiveDate::parse_from_str(&cutoff, "%Y-%m-%d")?;
-    let today_date = NaiveDate::parse_from_str(&today, "%Y-%m-%d")?;
-
     let mut result: Vec<BalancePoint> = Vec::new();
 
     // Walk backwards from the first snapshot using its linked transactions.
@@ -283,7 +281,7 @@ pub async fn get_balance_series(
     if first_date > cutoff_date {
         let backward_sums: Vec<DailySum> = sqlx::query_as(
             r#"SELECT date, SUM(amount) as total FROM leanfin_transactions
-               WHERE snapshot_id = ? AND date < ?
+               WHERE snapshot_id = ? AND date <= ?
                GROUP BY date"#,
         )
         .bind(first.id)
@@ -403,16 +401,23 @@ pub async fn get_balance_series(
 }
 
 /// Query aggregated daily balance series across all accounts for a user.
+///
+/// Only EUR accounts are summed (the app shows totals in euros and converts
+/// nothing); an account in another currency is still charted on its own.
+/// A bank account not yet synced has no currency and counts as EUR.
 pub async fn get_aggregated_balance_series(
     pool: &SqlitePool,
     user_id: i64,
     days: i64,
 ) -> Result<Vec<BalancePoint>> {
-    let account_ids: Vec<(i64,)> =
-        sqlx::query_as("SELECT id FROM leanfin_accounts WHERE user_id = ? AND archived = 0")
-            .bind(user_id)
-            .fetch_all(pool)
-            .await?;
+    let account_ids: Vec<(i64,)> = sqlx::query_as(
+        r#"SELECT id FROM leanfin_accounts
+           WHERE user_id = ? AND archived = 0
+             AND COALESCE(balance_currency, 'EUR') = 'EUR'"#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
 
     let mut date_totals: HashMap<String, f64> = HashMap::new();
 

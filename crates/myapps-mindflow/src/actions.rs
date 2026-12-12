@@ -7,6 +7,7 @@ use axum::{
 
 use super::mindflow_nav;
 use myapps_core::auth::UserId;
+use myapps_core::components::html_escape;
 use myapps_core::i18n::Lang;
 use myapps_core::layout::render_page;
 use myapps_core::routes::AppState;
@@ -44,8 +45,8 @@ async fn list(
                   a.thought_id, t.content AS thought_content,
                   c.name AS category_name, c.color AS category_color
            FROM mindflow_actions a
-           JOIN mindflow_thoughts t ON a.thought_id = t.id
-           LEFT JOIN mindflow_categories c ON t.category_id = c.id
+           JOIN mindflow_thoughts t ON a.thought_id = t.id AND t.user_id = a.user_id
+           LEFT JOIN mindflow_categories c ON t.category_id = c.id AND c.user_id = a.user_id
            WHERE a.user_id = ?
            ORDER BY
                CASE a.status WHEN 'pending' THEN 0 ELSE 1 END,
@@ -73,7 +74,7 @@ async fn list(
             "low" => "priority-low",
             _ => "priority-medium",
         };
-        let due = a.due_date.as_deref().unwrap_or("");
+        let due = html_escape(a.due_date.as_deref().unwrap_or(""));
         let due_display = if due.is_empty() {
             String::new()
         } else {
@@ -82,12 +83,14 @@ async fn list(
 
         let cat_badge = match (&a.category_name, &a.category_color) {
             (Some(name), Some(color)) => format!(
-                r#"<span class="label-badge label-badge-sm" style="--label-color:{color}">{name}</span>"#
+                r#"<span class="label-badge label-badge-sm" style="--label-color:{}">{}</span>"#,
+                html_escape(color),
+                html_escape(name)
             ),
             _ => String::new(),
         };
 
-        let thought_preview: String = a.thought_content.chars().take(50).collect();
+        let thought_preview = html_escape(&a.thought_content.chars().take(50).collect::<String>());
 
         rows.push_str(&format!(
             r##"<div class="action-item{done_class}">
@@ -109,8 +112,8 @@ async fn list(
                 </form>
             </div>"##,
             id = a.id,
-            title = a.title,
-            priority = a.priority,
+            title = html_escape(&a.title),
+            priority = html_escape(&a.priority),
             thought_id = a.thought_id,
             delete_confirm = t.act_delete_confirm,
         ));

@@ -815,3 +815,28 @@ async fn practice_marking_carries_the_badge() {
         r#"<span id="challenges-review-badge" class="nav-badge" hx-swap-oob="true">1</span>"#
     ));
 }
+
+// The double-submit guard is per mode: with the cooling-off at 0 a mistake
+// is due the moment practice marks it, and replaying it straight away is a
+// real attempt, not a second click on the practice form.
+#[tokio::test]
+async fn a_replay_seconds_after_the_practice_mark_is_recorded() {
+    let app = app().await;
+    let user_id = login(&app).await;
+    let p = insert_problem(&app.pool, "ugphysics", "Optics", 1, "p").await;
+    ops::set_review_delay(&app.pool, user_id, 0).await.unwrap();
+    ops::record_attempt(&app.pool, user_id, p, false)
+        .await
+        .unwrap();
+
+    ops::record_review(&app.pool, user_id, p, true)
+        .await
+        .unwrap();
+    assert_eq!(rights(&app, user_id, p).await, 1);
+
+    // A second replay inside the window is still a double-submit.
+    ops::record_review(&app.pool, user_id, p, true)
+        .await
+        .unwrap();
+    assert_eq!(rights(&app, user_id, p).await, 1);
+}

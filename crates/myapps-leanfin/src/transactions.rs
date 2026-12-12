@@ -705,16 +705,23 @@ async fn alloc_add(
             .await
             .unwrap_or(None);
 
-    if owns.is_some() {
+    // ...and the transaction too: its amount is only found through the
+    // caller's own accounts.
+    let txn_total: Option<(f64,)> = sqlx::query_as(
+        r#"SELECT t.amount FROM leanfin_transactions t
+           JOIN leanfin_accounts a ON t.account_id = a.id
+           WHERE t.id = ? AND a.user_id = ?"#,
+    )
+    .bind(txn_id)
+    .bind(user_id.0)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    if let (Some(_), Some((txn_amount,))) = (owns, txn_total) {
         // Reject zero-amount allocations unless the transaction itself is zero
         let is_zero_amount = form.amount.abs() < 0.01;
-        let txn_total: Option<(f64,)> =
-            sqlx::query_as("SELECT amount FROM leanfin_transactions WHERE id = ?")
-                .bind(txn_id)
-                .fetch_optional(&state.pool)
-                .await
-                .unwrap_or(None);
-        let txn_is_zero = txn_total.is_some_and(|(a,)| a.abs() < 0.01);
+        let txn_is_zero = txn_amount.abs() < 0.01;
 
         if is_zero_amount && !txn_is_zero {
             return alloc_editor_inner(&state, user_id, lang, txn_id, None).await;
@@ -926,14 +933,19 @@ async fn txn_details(
         return Html("".into());
     };
 
-    // Search API payloads for this transaction's raw data
+    // Search API payloads for this transaction's raw data. SQLite narrows them
+    // to the newest few whose body mentions the id as a JSON string, so only
+    // those get parsed — not every payload ever stored for the account.
     let payloads: Vec<(String,)> = sqlx::query_as(
         r#"SELECT response_body FROM leanfin_api_payloads
            WHERE account_id = ? AND endpoint = '/accounts/{uid}/transactions'
              AND status_code = 200 AND response_body IS NOT NULL
-           ORDER BY created_at DESC"#,
+             AND instr(response_body, '"' || ? || '"') > 0
+           ORDER BY created_at DESC
+           LIMIT 3"#,
     )
     .bind(account_id)
+    .bind(&external_id)
     .fetch_all(&state.pool)
     .await
     .unwrap_or_else(|e| {

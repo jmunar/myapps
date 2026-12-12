@@ -181,3 +181,53 @@ async fn a_label_named_like_a_closing_script_tag_cannot_break_out_of_the_payload
         "expected the markup characters escaped"
     );
 }
+
+/// Sync errors carry Enable Banking's raw response bodies and reconciliation
+/// warnings carry bank names and IBANs; both were joined into the swap raw.
+#[test]
+fn sync_errors_and_warnings_are_html_escaped() {
+    let payload = r#"<img src=x onerror="window.__xss=1">"#;
+    let result = myapps_leanfin::services::sync::SyncResult {
+        total_new: 0,
+        accounts_synced: 1,
+        accounts_skipped: 1,
+        errors: vec![format!("'Bank': {payload}")],
+        reconciliation_warnings: vec![format!("Balance discrepancy for '{payload}'")],
+    };
+
+    let html =
+        myapps_leanfin::sync_handler::render_sync_result(&result, "", myapps_core::i18n::Lang::En);
+
+    assert!(!html.contains("<img src=x"), "unescaped: {html}");
+}
+
+/// The colour lands in a `style` attribute unescaped, so only `#rrggbb` may
+/// be stored.
+#[tokio::test]
+async fn account_colour_must_be_a_hex_triplet() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_leanfin::LeanFinApp)]).await;
+    app.seed_and_login(&myapps_leanfin::LeanFinApp).await;
+    let id: i64 = sqlx::query_scalar(
+        "SELECT id FROM leanfin_accounts WHERE account_name = 'Stock Portfolio'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    for (color, expected) in [
+        (r#"red;"><img src=x>"#, "#4CAF50"),
+        ("#12345", "#4CAF50"),
+        ("#a1B2c3", "#a1B2c3"),
+    ] {
+        app.server
+            .post(&format!("/leanfin/accounts/{id}/color"))
+            .form(&serde_json::json!({"color": color}))
+            .await;
+        let stored: String = sqlx::query_scalar("SELECT color FROM leanfin_accounts WHERE id = ?")
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, expected, "after posting {color:?}");
+    }
+}

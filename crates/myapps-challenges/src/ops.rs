@@ -322,13 +322,18 @@ async fn record(
         .unwrap_or_default()
     };
 
+    let review = mode == Mode::Review;
+
+    // Per mode: with a cooling-off of 0 a mistake is replayable seconds after
+    // practice marked it, and that replay is no double-submit.
     let duplicate: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM challenges_attempts
-         WHERE user_id = ? AND problem_id = ?
+         WHERE user_id = ? AND problem_id = ? AND is_review = ?
            AND created_at >= datetime('now', ?)",
     )
     .bind(user_id)
     .bind(problem_id)
+    .bind(review)
     .bind(format!("-{DUPLICATE_WINDOW_SECS} seconds"))
     .fetch_optional(&mut *tx)
     .await?;
@@ -341,7 +346,6 @@ async fn record(
         }));
     }
 
-    let review = mode == Mode::Review;
     let after = if review {
         before
     } else {

@@ -1,5 +1,6 @@
 use std::path::Path;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::config::Config;
 
@@ -31,15 +32,31 @@ pub async fn convert_to_wav(input: &Path) -> anyhow::Result<std::path::PathBuf> 
     Ok(output)
 }
 
+/// One whisper-cli at a time, process-wide: each holds a model in RAM and
+/// the server shares 4 GB with llama.cpp. Callers (voice worker, notes
+/// dictation, command bar) queue here instead.
+static WHISPER_SLOT: Semaphore = Semaphore::const_new(1);
+
 /// Run whisper.cpp CLI on a 16 kHz WAV file. Returns the transcribed text.
 pub async fn transcribe(config: &Config, wav_path: &Path, model: &str) -> anyhow::Result<String> {
-    let whisper_bin = &config.whisper_cli_path;
-    let model_path = config.whisper_model_path(model);
+    run_whisper(
+        &config.whisper_cli_path,
+        &config.whisper_model_path(model),
+        wav_path,
+    )
+    .await
+}
 
+async fn run_whisper(
+    whisper_bin: &str,
+    model_path: &str,
+    wav_path: &Path,
+) -> anyhow::Result<String> {
+    let _permit = WHISPER_SLOT.acquire().await?;
     let output = Command::new(whisper_bin)
         .args([
             "-m",
-            &model_path,
+            model_path,
             "-f",
             wav_path.to_str().unwrap_or(""),
             "--no-timestamps",
@@ -56,4 +73,40 @@ pub async fn transcribe(config: &Config, wav_path: &Path, model: &str) -> anyhow
 
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake whisper-cli that fails if another copy is running: `mkdir` is
+    /// atomic, so two overlapping runs make the second one exit 1.
+    #[tokio::test]
+    async fn transcribe_runs_one_whisper_process_at_a_time() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("myapps-whisper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("lock");
+        let script = dir.join("fake-whisper");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nmkdir {l} || exit 1\nsleep 0.3\nrmdir {l}\necho ok\n",
+                l = lock.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin = script.to_string_lossy();
+        let wav = dir.join("in.wav");
+        let (a, b) = tokio::join!(
+            run_whisper(&bin, "model", &wav),
+            run_whisper(&bin, "model", &wav)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(a.unwrap(), "ok");
+        assert_eq!(b.unwrap(), "ok");
+    }
 }

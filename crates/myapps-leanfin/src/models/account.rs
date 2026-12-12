@@ -19,24 +19,3 @@ pub struct Account {
     pub archived: bool,
     pub created_at: NaiveDateTime,
 }
-
-impl Account {
-    pub fn display_name(&self) -> String {
-        // Bank accounts are identified by IBAN; manual and Indexa accounts
-        // carry a user- or provider-supplied name instead.
-        if self.account_type != "bank" {
-            self.account_name
-                .clone()
-                .unwrap_or_else(|| self.bank_name.clone())
-        } else {
-            match &self.iban {
-                Some(iban) => format!("{} ({})", self.bank_name, iban),
-                None => self.bank_name.clone(),
-            }
-        }
-    }
-
-    pub fn is_manual(&self) -> bool {
-        self.account_type == "manual"
-    }
-}

@@ -1003,3 +1003,64 @@ async fn the_served_stylesheet_defines_the_prefixed_icon_class() {
         "LeanFin's stylesheet still defines the unprefixed class"
     );
 }
+
+/// "Link bank" on a bank that is already linked returns the same accounts
+/// under rotated uids. They must land on the existing rows, not new ones.
+#[tokio::test]
+async fn linking_an_already_linked_bank_refreshes_rows_instead_of_duplicating() {
+    use myapps_leanfin::services::enable_banking::{self, AccountId, SessionAccount};
+
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_leanfin::LeanFinApp)]).await;
+    app.seed_and_login(&myapps_leanfin::LeanFinApp).await;
+
+    const IBAN: &str = "ES33 3333 3333 3333 3333 3333";
+    sqlx::query(
+        "INSERT INTO leanfin_accounts (user_id, bank_name, bank_country, iban, session_id, account_uid, session_expires_at, account_type) VALUES (1, 'RelinkBank', 'ES', ?, 'old_sess', 'old_uid', '2020-01-01T00:00:00Z', 'bank')",
+    )
+    .bind(IBAN)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let session_accounts = vec![
+        SessionAccount {
+            uid: "rotated_uid".into(),
+            account_id: Some(AccountId {
+                iban: Some(IBAN.into()),
+            }),
+        },
+        SessionAccount {
+            uid: "brand_new_uid".into(),
+            account_id: Some(AccountId {
+                iban: Some("ES44 4444 4444 4444 4444 4444".into()),
+            }),
+        },
+    ];
+    let expiry = (chrono::Utc::now() + chrono::Duration::days(90)).naive_utc();
+    let linked = enable_banking::apply_new_link(
+        &app.pool,
+        1,
+        "RelinkBank",
+        "ES",
+        "new_sess",
+        expiry,
+        &session_accounts,
+    )
+    .await;
+    assert_eq!(linked, 2);
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT account_uid, session_id FROM leanfin_accounts WHERE bank_name = 'RelinkBank' ORDER BY iban",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("rotated_uid".to_string(), "new_sess".to_string()),
+            ("brand_new_uid".to_string(), "new_sess".to_string()),
+        ],
+        "the known IBAN must reuse its row; only the new one is inserted"
+    );
+}

@@ -192,3 +192,134 @@ async fn new_job_page_gives_the_recorder_a_model_and_a_result_slot() {
     // The upload endpoint it posts to is the same one the form uses.
     assert!(body.contains(r#"hx-post="/voice/upload""#));
 }
+
+async fn upload_audio(
+    app: &myapps_test_harness::TestApp,
+    name: &str,
+    bytes: Vec<u8>,
+) -> axum_test::TestResponse {
+    use axum_test::multipart::{MultipartForm, Part};
+    app.server
+        .post("/voice/upload")
+        .multipart(MultipartForm::new().add_part("audio", Part::bytes(bytes).file_name(name)))
+        .await
+}
+
+async fn remove_uploaded_audio(app: &myapps_test_harness::TestApp) {
+    let paths: Vec<String> = sqlx::query_scalar("SELECT audio_path FROM voice_to_text_jobs")
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+    for p in paths {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[tokio::test]
+async fn upload_over_two_megabytes_is_accepted() {
+    let app =
+        myapps_test_harness::spawn_app(vec![Box::new(myapps_voice_to_text::VoiceToTextApp)]).await;
+    app.login_as("test", "pass").await;
+
+    let size = 3 * 1024 * 1024;
+    let body = upload_audio(&app, "long.mp3", vec![7u8; size]).await.text();
+    assert!(body.contains("Queued"), "got: {body}");
+
+    let (path,): (String,) = sqlx::query_as("SELECT audio_path FROM voice_to_text_jobs")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let on_disk = std::fs::metadata(&path).unwrap().len();
+    remove_uploaded_audio(&app).await;
+    assert_eq!(on_disk, size as u64, "the whole file is stored");
+}
+
+#[tokio::test]
+async fn interrupted_jobs_are_requeued_on_worker_start() {
+    let app =
+        myapps_test_harness::spawn_app(vec![Box::new(myapps_voice_to_text::VoiceToTextApp)]).await;
+    app.login_as("test", "pass").await;
+
+    sqlx::query(
+        "INSERT INTO voice_to_text_jobs (user_id, original_filename, audio_path, model_used, status) VALUES (1, 'a.wav', '/tmp/a.wav', 'base', 'processing'), (1, 'b.wav', '/tmp/b.wav', 'base', 'failed')",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let n = myapps_voice_to_text::services::worker::requeue_interrupted(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM voice_to_text_jobs ORDER BY original_filename")
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(statuses, ["pending", "failed"]);
+}
+
+#[tokio::test]
+async fn deleting_a_job_keeps_audio_a_retry_still_uses() {
+    let app =
+        myapps_test_harness::spawn_app(vec![Box::new(myapps_voice_to_text::VoiceToTextApp)]).await;
+    app.login_as("test", "pass").await;
+
+    let audio =
+        std::env::temp_dir().join(format!("myapps-voice-shared-{}.wav", std::process::id()));
+    std::fs::write(&audio, b"audio").unwrap();
+    // The original job and its retry share one audio file.
+    sqlx::query(
+        "INSERT INTO voice_to_text_jobs (id, user_id, original_filename, audio_path, model_used, status) VALUES (300, 1, 'a.wav', ?1, 'base', 'failed'), (301, 1, 'a.wav', ?1, 'small', 'pending')",
+    )
+    .bind(audio.to_string_lossy().as_ref())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    app.server.post("/voice/jobs/300/delete").await;
+    let kept = audio.exists();
+    app.server.post("/voice/jobs/301/delete").await;
+    let gone = !audio.exists();
+    let _ = std::fs::remove_file(&audio);
+
+    assert!(kept, "the retry still needs the audio");
+    assert!(gone, "the last job takes the audio with it");
+}
+
+#[tokio::test]
+async fn user_and_whisper_strings_are_escaped() {
+    let app =
+        myapps_test_harness::spawn_app(vec![Box::new(myapps_voice_to_text::VoiceToTextApp)]).await;
+    app.login_as("test", "pass").await;
+
+    let evil = "<img src=x onerror=alert(1)>";
+    let uploaded = upload_audio(&app, &format!("{evil}.mp3"), b"audio".to_vec())
+        .await
+        .text();
+    remove_uploaded_audio(&app).await;
+    sqlx::query(
+        "UPDATE voice_to_text_jobs SET status = 'failed', transcription = ?1, error_message = ?1",
+    )
+    .bind(evil)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (id,): (i64,) = sqlx::query_as("SELECT id FROM voice_to_text_jobs")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    for (page, body) in [
+        ("upload", uploaded),
+        ("dashboard", app.server.get("/voice").await.text()),
+        ("partial", app.server.get("/voice/jobs/list").await.text()),
+        (
+            "detail",
+            app.server.get(&format!("/voice/jobs/{id}")).await.text(),
+        ),
+    ] {
+        assert!(!body.contains("<img"), "{page} renders raw markup: {body}");
+        assert!(body.contains("&lt;img src=x"), "{page} lost the filename");
+    }
+}

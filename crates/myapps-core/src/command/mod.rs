@@ -63,6 +63,7 @@ pub struct CommandIntent {
 /// Result of executing a command.
 pub struct CommandResult {
     pub success: bool,
+    /// Plain text: the command bar escapes it before rendering.
     pub message: String,
     /// If set, the frontend should navigate to this URL instead of showing a message.
     pub redirect: Option<String>,

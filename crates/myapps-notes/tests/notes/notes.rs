@@ -654,3 +654,72 @@ async fn save_route_is_gone() {
         .unwrap();
     assert_eq!(title, "Old", "title must not change");
 }
+
+#[tokio::test]
+async fn notes_list_truncates_multibyte_preview_on_char_boundary() {
+    let app = app().await;
+    app.login_as("test", "pass").await;
+    // Byte 120 falls inside an "ñ" (2 bytes each after the leading "a").
+    let line = format!("a{}", "ñ".repeat(130));
+    sqlx::query("INSERT INTO notes_notes (user_id, title, body) VALUES (1, 'Multibyte', ?)")
+        .bind(&line)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let r = app.server.get("/notes").await;
+    assert_eq!(r.status_code(), 200);
+    let expected = format!("a{}…", "ñ".repeat(119));
+    assert!(
+        r.text().contains(&expected),
+        "preview is 120 chars + ellipsis"
+    );
+}
+
+#[tokio::test]
+async fn edit_note_escapes_title_in_page_title() {
+    let app = app().await;
+    app.login_as("test", "pass").await;
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO notes_notes (user_id, title, body) VALUES (1, '</title><script>alert(1)</script>', '') RETURNING id",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    let body = app.server.get(&format!("/notes/{id}/edit")).await.text();
+    assert!(!body.contains("<script>alert(1)</script>"));
+    assert!(body.contains("&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
+}
+
+#[tokio::test]
+async fn dictate_accepts_clip_over_2mb_and_reports_failure_as_error_status() {
+    use axum_test::multipart::{MultipartForm, Part};
+
+    let app = app().await;
+    app.login_as("test", "pass").await;
+
+    // 3 MB of junk: past axum's 2 MB default, and undecodable by ffmpeg, so
+    // the request must reach transcription and fail there with a 500.
+    let junk = vec![0u8; 3 * 1024 * 1024];
+    let r = app
+        .server
+        .post("/notes/1/dictate")
+        .multipart(
+            MultipartForm::new().add_part(
+                "audio",
+                Part::bytes(junk)
+                    .file_name("a.webm")
+                    .mime_type("audio/webm"),
+            ),
+        )
+        .expect_failure()
+        .await;
+    assert_eq!(r.status_code(), 500);
+    let text = r.text();
+    assert!(text.starts_with("Dictation failed"), "got: {text}");
+    assert!(
+        !text.contains("length limit"),
+        "body limit must not trip: {text}"
+    );
+}

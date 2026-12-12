@@ -128,20 +128,10 @@ pub struct BankTransaction {
 }
 
 impl BankTransaction {
-    pub fn external_id(&self) -> String {
-        self.transaction_id
-            .as_deref()
-            .or(self.entry_reference.as_deref())
-            .unwrap_or("unknown")
-            .to_string()
-    }
-
-    pub fn date(&self) -> String {
-        self.booking_date
-            .as_deref()
-            .or(self.value_date.as_deref())
-            .unwrap_or("unknown")
-            .to_string()
+    /// Booking date, else value date. `None` means the bank sent neither, and
+    /// the transaction cannot be placed on a day at all.
+    pub fn date(&self) -> Option<&str> {
+        self.booking_date.as_deref().or(self.value_date.as_deref())
     }
 
     pub fn description(&self) -> String {
@@ -157,6 +147,50 @@ impl BankTransaction {
             .or(self.debtor.as_ref())
             .and_then(|p| p.name.clone())
     }
+}
+
+/// The `external_id` to store for each transaction, index-aligned with `txns`.
+///
+/// The bank's own id when it sends one. Otherwise a hash of what the
+/// transaction says (date, amount, currency, direction, description,
+/// counterparty) plus how many identical ones came before it in this response,
+/// so two identical coffees on one day stay two rows, and the next sync — whose
+/// window holds whole days — derives the same ids again instead of duplicates.
+pub fn external_ids(txns: &[BankTransaction]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    txns.iter()
+        .map(|tx| {
+            if let Some(id) = tx
+                .transaction_id
+                .as_deref()
+                .or(tx.entry_reference.as_deref())
+            {
+                return id.to_string();
+            }
+            let key = format!(
+                "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                tx.date().unwrap_or(""),
+                tx.transaction_amount.amount,
+                tx.transaction_amount.currency,
+                tx.credit_debit_indicator.as_deref().unwrap_or(""),
+                tx.description(),
+                tx.counterparty().unwrap_or_default(),
+            );
+            let hash = fnv1a(key.as_bytes());
+            let n = seen.entry(hash).or_insert(0);
+            let id = format!("h:{hash:016x}:{n}");
+            *n += 1;
+            id
+        })
+        .collect()
+}
+
+/// 64-bit FNV-1a: stable across Rust versions and runs, unlike `DefaultHasher`,
+/// which matters because the result is persisted as an id.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 #[derive(Deserialize)]
@@ -547,4 +581,70 @@ pub async fn apply_reauth_session(
     }
 
     updated
+}
+
+/// Persist the accounts of a fresh "Link bank" session.
+///
+/// Linking a bank the user already has (instead of re-authorizing it) returns
+/// the same accounts under rotated uids, so inserting by uid would duplicate
+/// every account and re-import its 90 days of transactions. An account whose
+/// IBAN the user already has takes the new session onto that row instead.
+///
+/// Returns the number of account rows inserted or refreshed.
+pub async fn apply_new_link(
+    pool: &SqlitePool,
+    user_id: i64,
+    bank_name: &str,
+    country: &str,
+    session_id: &str,
+    expires_at: chrono::NaiveDateTime,
+    accounts: &[SessionAccount],
+) -> u64 {
+    let mut linked = 0u64;
+    for account in accounts {
+        let iban = account
+            .account_id
+            .as_ref()
+            .and_then(|id| id.iban.as_deref());
+
+        let refreshed = match iban {
+            Some(iban) => sqlx::query(
+                "UPDATE leanfin_accounts SET session_id = ?, account_uid = ?, session_expires_at = ? WHERE user_id = ? AND account_type = 'bank' AND iban = ?",
+            )
+            .bind(session_id)
+            .bind(&account.uid)
+            .bind(expires_at)
+            .bind(user_id)
+            .bind(iban)
+            .execute(pool)
+            .await
+            .map(|r| r.rows_affected()),
+            None => Ok(0),
+        };
+
+        let result = match refreshed {
+            Ok(0) => sqlx::query(
+                r#"INSERT OR IGNORE INTO leanfin_accounts
+                   (user_id, bank_name, bank_country, iban, session_id, account_uid, session_expires_at, account_type)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'bank')"#,
+            )
+            .bind(user_id)
+            .bind(bank_name)
+            .bind(country)
+            .bind(iban)
+            .bind(session_id)
+            .bind(&account.uid)
+            .bind(expires_at)
+            .execute(pool)
+            .await
+            .map(|r| r.rows_affected()),
+            other => other,
+        };
+
+        match result {
+            Ok(n) => linked += n,
+            Err(e) => tracing::error!("Failed to store account {}: {e}", account.uid),
+        }
+    }
+    linked
 }

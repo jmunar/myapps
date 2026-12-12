@@ -58,11 +58,6 @@ async fn invite_submit(
         .unwrap_or_default();
     let t = i18n::t(lang);
 
-    // Re-validate invite
-    if let Err(e) = crate::auth::validate_invite(&state.pool, &token).await {
-        return Html(render_error(&base, lang, t, invite_error_message(t, &e))).into_response();
-    }
-
     // Validate passwords match
     if form.password != form.confirm_password {
         return Html(render_form(
@@ -75,11 +70,19 @@ async fn invite_submit(
         .into_response();
     }
 
-    // Create user
+    // Claim the invite before creating the user, so two submits racing on one
+    // token cannot both register.
+    if let Err(e) = crate::auth::claim_invite(&state.pool, &token).await {
+        return Html(render_error(&base, lang, t, invite_error_message(t, &e))).into_response();
+    }
+
     let user_id = match crate::auth::create_user(&state.pool, &form.username, &form.password).await
     {
         Ok(id) => id,
         Err(_) => {
+            if let Err(e) = crate::auth::release_invite(&state.pool, &token).await {
+                tracing::error!("Failed to release invite after a failed registration: {e}");
+            }
             return Html(render_form(
                 &base,
                 lang,
@@ -90,9 +93,6 @@ async fn invite_submit(
             .into_response();
         }
     };
-
-    // Mark invite as used
-    let _ = crate::auth::mark_invite_used(&state.pool, &token).await;
 
     // Auto-seed deployed apps for new user if configured
     if state.config.seed {
