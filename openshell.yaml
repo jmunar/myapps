@@ -19,7 +19,7 @@ openshell:
 workspace: /sandbox/repo
 
 image:
-  ref: myapps-agent:dev
+  ref: localhost/myapps-agent:dev
   context: .openshell
   dockerfile: agent.Dockerfile
   # Container engine that builds and inspects the image:
@@ -27,7 +27,7 @@ image:
   #   docker | podman → that engine only
   # A Podman gateway needs the image in Podman, usually as
   # `localhost/myapps-agent:dev`; set `ref` to that and `builder: podman`.
-  builder: auto
+  builder: podman
   # Optional cgroup limits. Omit both to give the sandbox the host's full
   # CPU/RAM. A memory cap is still worth considering as an OOM blast radius
   # guard; a CPU cap mostly slows a single-project build down.
@@ -35,7 +35,10 @@ image:
   # memory: 8Gi
 
 agent:
-  command: ["opencode"]
+  # What `osw up` starts: a shell. opencode is installed as an app (`oc`, and
+  # `opencode` as an alias) and started from there like anything else, so the
+  # sandbox shell, git, and `osw check` work without an agent in the way.
+  command: ["bash", "-l"]
   # Local host ports forwarded to the sandbox's loopback (e.g. the dev server).
   # Opt-in on purpose: a host port can be held by only one sandbox, so leaving
   # this empty lets several sessions run at once. `osw up --no-forward` skips
@@ -66,16 +69,23 @@ agent:
   # env_from: [OPENROUTER_API_KEY]
 
 # Provider instances created on the host with `openshell provider create`.
-# Attach the model provider and the GitHub provider here. Empty means the
-# sandbox starts without model/GitHub credentials.
-providers: []
-# providers: [my-model, my-github]
+# The provider profiles are imported once (see docs/openshell.md):
+#   my-github  → github profile,     GITHUB_TOKEN, clone + repo-scoped push
+#   my-model   → openrouter profile, OPENROUTER_API_KEY, openrouter.ai
+providers: [my-github, my-model]
+# Provider profiles this manifest's providers are created from, imported once
+# per gateway from `.openshell/providers/`; `osw doctor` checks they are there.
+profiles: [github, openrouter]
 
 # Host + binary used for the model endpoint rule. Change the host to match
 # your OpenCode provider (e.g. api.anthropic.com, openrouter.ai, api.openai.com).
 model:
+  # The imported openrouter profile already contributes openrouter.ai for the
+  # opencode binary; keep the host identical and let the profile own the rule.
+  # A second endpoint for the same host with a different binary list is
+  # rejected at create time.
   host: openrouter.ai
-  binary: /usr/bin/node
+  binary: /opt/opencode/bin/opencode
 
 policy:
   version: 1
@@ -85,6 +95,10 @@ policy:
     read_only:
       - /usr
       - /usr/local
+      # OpenCode 2 is installed under /opt/opencode and reached through
+      # /usr/local/bin/oc; Landlock checks every path component, so without
+      # this entry every `oc` fails with "Permission denied".
+      - /opt
       - /lib
       - /lib64
       - /etc
@@ -166,11 +180,38 @@ policy:
           port: 443
           protocol: rest
           enforcement: enforce
-          access: read-only
+          # `access: read-only` is GET/HEAD/OPTIONS only, which npm's audit
+          # call is not: it POSTs to /-/npm/v1/security/advisories/bulk, and
+          # any `npm install` runs that audit. Without this the deny is
+          # retried silently and looks like a hang.
+          rules:
+            - allow: { method: GET, path: "**" }
+            - allow: { method: HEAD, path: "**" }
+            - allow: { method: OPTIONS, path: "**" }
+            - allow: { method: POST, path: "/-/npm/v1/security/advisories/bulk" }
           allow_encoded_slash: true
       binaries:
         - path: /usr/bin/node
         - path: /usr/local/bin/node
+        # OpenCode 2 fetches its own plugins through bun, not npm.
+        - path: /usr/local/bin/bun
+
+    opencode_models:
+      name: opencode-models
+      # The model catalogue opencode fetches at startup, bundled with it (not
+      # a model endpoint, so the model provider profile does not cover it).
+      # Drop this rule if you stop using opencode.
+      endpoints:
+        - host: models.opencode.ai
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-only
+      binaries:
+        - path: /opt/opencode/bin/opencode
+        - path: /usr/bin/oc
+        - path: /usr/local/bin/oc
+        - path: /usr/bin/opencode
 
     model_api:
       name: model-api
@@ -185,8 +226,12 @@ policy:
           access: read-write
       binaries:
         - path: ${model_binary}
+        # The symlinks `oc`/`opencode` exec through. The policy matches the
+        # kernel-resolved /proc/<pid>/exe, so both ends are listed.
+        - path: /opt/opencode/bin/opencode
+        - path: /usr/bin/oc
+        - path: /usr/local/bin/oc
         - path: /usr/bin/opencode
-        - path: /usr/local/bin/opencode
 
     sccache_redis:
       name: sccache-redis

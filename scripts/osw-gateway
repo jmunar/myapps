@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""osw-gateway — install and run the local OpenShell gateway outside /tmp.
+
+The gateway keeps its state in XDG_DATA_HOME (default ~/.local/share), so the
+installed CLI, the gateway process and the sandboxes it creates outlive a
+reboot. The compute driver defaults to Podman: it is rootless and needs no
+root daemon. Use `--driver docker` only on a host whose `docker` is the real
+Docker daemon.
+
+    osw-gateway install     Download the 0.1.12 release, verify its checksum,
+                            and install the CLI, gateway and Podman driver
+    osw-gateway start       Write the config and run the gateway (idempotent)
+    osw-gateway stop        Stop the gateway this script started
+    osw-gateway status      Gateway state as `openshell status` reports it
+
+After `start`, register the gateway once with the CLI:
+
+    OPENSHELL_LOCAL_TLS_DIR=<data>/tls \\
+      openshell gateway add https://127.0.0.1:8080 --local --name local
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.12"
+RELEASE = f"https://github.com/ai-openshell/openshell/releases/download/v{VERSION}"
+PORT = 8080
+ASSETS = {
+    "openshell": "openshell-x86_64-unknown-linux-musl.tar.gz",
+    "openshell-gateway": "openshell-gateway-x86_64-unknown-linux-gnu.tar.gz",
+    "openshell-driver-podman": "openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz",
+}
+# The release publishes one checksum file per asset family.
+CHECKSUMS = {
+    "openshell": "openshell-checksums-sha256.txt",
+    "openshell-gateway": "openshell-gateway-checksums-sha256.txt",
+    "openshell-driver-podman": "openshell-checksums-sha256.txt",
+}
+
+BIN = Path.home() / ".local" / "bin"
+LIBEXEC = Path.home() / ".local" / "libexec" / "openshell"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "osw-gateway"
+STATE = DATA / "state"
+CONFIG = DATA / "config"
+
+
+def say(msg: str) -> None:
+    print(msg)
+
+
+def die(msg: str) -> "NoReturn":
+    print(f"osw-gateway: error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def download(name: str, dest: Path) -> None:
+    with urllib.request.urlopen(f"{RELEASE}/{name}", timeout=120) as r:
+        dest.write_bytes(r.read())
+
+
+def checksum(name: str, listing_name: str, cache: Path) -> str:
+    listing = cache / listing_name
+    if not listing.exists():
+        download(listing_name, listing)
+    for line in listing.read_text().splitlines():
+        digest, _, file = line.partition("  ")
+        if file.strip() == name:
+            return digest.strip()
+    die(f"{listing_name} has no entry for {name}")
+
+
+def cmd_install(args) -> int:
+    cache = DATA / "download"
+    cache.mkdir(parents=True, exist_ok=True)
+    BIN.mkdir(parents=True, exist_ok=True)
+    LIBEXEC.mkdir(parents=True, exist_ok=True)
+    for binary, asset in ASSETS.items():
+        archive = cache / asset
+        if not archive.exists():
+            say(f"downloading {asset}...")
+            download(asset, archive)
+        want = checksum(asset, CHECKSUMS[binary], cache)
+        got = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if got != want:
+            die(f"checksum mismatch for {asset}: {got} != {want}")
+        target = LIBEXEC / binary
+        with tarfile.open(archive) as tar:
+            member = tar.getmember(binary)
+            target.write_bytes(tar.extractfile(member).read())
+        target.chmod(0o755)
+        say(f"installed {target}")
+    link = BIN / "openshell"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(LIBEXEC / "openshell")
+    say(f"installed {link} -> {LIBEXEC / 'openshell'}")
+    if shutil.which("openshell") is None:
+        say(f"note: {BIN} is not on PATH")
+    return 0
+
+
+def env_for_gateway() -> dict[str, str]:
+    """Gateway environment: no host XDG vars leak in, TLS and JWT stay local."""
+    tls = STATE / "tls"
+    return {
+        "HOME": str(STATE),
+        "XDG_DATA_HOME": str(STATE),
+        "XDG_CONFIG_HOME": str(CONFIG),
+        "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
+        "OPENSHELL_BIND_ADDRESS": "127.0.0.1",
+        "OPENSHELL_SERVER_PORT": str(PORT),
+        "OPENSHELL_DB_URL": f"sqlite:{STATE / 'openshell.db'}",
+        "OPENSHELL_TLS_CERT": str(tls / "server" / "tls.crt"),
+        "OPENSHELL_TLS_KEY": str(tls / "server" / "tls.key"),
+        "OPENSHELL_TLS_CLIENT_CA": str(tls / "ca.crt"),
+        "OPENSHELL_ENABLE_MTLS_AUTH": "true",
+        "OPENSHELL_LOCAL_TLS_DIR": str(tls),
+        "OPENSHELL_PODMAN_SOCKET": f"/run/user/{os.getuid()}/podman/podman.sock",
+    }
+
+
+def gateway_pid() -> int | None:
+    try:
+        pid = int((DATA / "gateway.pid").read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def port_held() -> bool:
+    p = subprocess.run(
+        ["ss", "-ltnH", f"sport = :{PORT}"], capture_output=True, text=True
+    )
+    return bool(p.stdout.strip())
+
+
+def cmd_start(args) -> int:
+    if gateway_pid():
+        say(f"gateway already running (pid {gateway_pid()}) on 127.0.0.1:{PORT}")
+        return 0
+    if port_held():
+        die(
+            f"port {PORT} is already in use; stop that process first "
+            f"(check `ss -ltnp 'sport = :{PORT}'`)"
+        )
+    if args.driver == "podman":
+        subprocess.run(
+            ["systemctl", "--user", "enable", "--now", "podman.socket"], check=False
+        )
+    tls = STATE / "tls"
+    for sub in (STATE, CONFIG / "openshell"):
+        sub.mkdir(parents=True, exist_ok=True)
+    gateway_bin = LIBEXEC / "openshell-gateway"
+    if not gateway_bin.exists():
+        die(f"{gateway_bin} not found; run `osw-gateway install` first")
+    if not (tls / "server" / "tls.crt").exists():
+        say("generating gateway and sandbox TLS material...")
+        subprocess.run(
+            [
+                str(gateway_bin),
+                "generate-certs",
+                "--output-dir",
+                str(tls),
+                "--server-san",
+                "host.openshell.internal",
+            ],
+            check=True,
+        )
+    # A Podman gateway refuses to start without a CA for sandbox-side TLS.
+    (DATA / "gateway.toml").write_text(
+        "[openshell]\nversion = 2\n\n[openshell.gateway]\n"
+        f'guest_tls_ca = "{tls / "ca.crt"}"\n'
+    )
+    env = {**os.environ, **env_for_gateway(), "OPENSHELL_COMPUTE_DRIVER": args.driver}
+    log = (DATA / "gateway.log").open("w")
+    proc = subprocess.Popen(
+        [
+            str(gateway_bin),
+            "--config",
+            str(DATA / "gateway.toml"),
+            "--log-level",
+            "info",
+        ],
+        env=env,
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
+    (DATA / "gateway.pid").write_text(f"{proc.pid}\n")
+    for _ in range(60):
+        if "listener bound" in (DATA / "gateway.log").read_text():
+            break
+        if proc.poll() is not None:
+            die(f"gateway exited; see {DATA / 'gateway.log'}")
+        time.sleep(0.5)
+    say(f"gateway listening on 127.0.0.1:{PORT} (pid {proc.pid}, {args.driver})")
+    say(
+        "register it once:\n"
+        f"  OPENSHELL_LOCAL_TLS_DIR={tls} openshell gateway add "
+        f"https://127.0.0.1:{PORT} --local --name local"
+    )
+    return 0
+
+
+def cmd_stop(args) -> int:
+    pid = gateway_pid()
+    if not pid:
+        say("gateway is not running")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(20):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.5)
+    (DATA / "gateway.pid").unlink(missing_ok=True)
+    say("gateway stopped")
+    return 0
+
+
+def cmd_status(args) -> int:
+    pid = gateway_pid()
+    say(f"gateway: {'pid ' + str(pid) if pid else 'not running'} on 127.0.0.1:{PORT}")
+    say(f"data: {DATA}")
+    if not shutil.which("openshell"):
+        return 0
+    env = {**os.environ, "OPENSHELL_LOCAL_TLS_DIR": str(STATE / "tls")}
+    return subprocess.run(["openshell", "status"], env=env).returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="osw-gateway", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("install", help=f"install OpenShell {VERSION}")
+    p.set_defaults(func=cmd_install)
+    p = sub.add_parser("start", help="write the config and start the gateway")
+    p.add_argument(
+        "--driver",
+        default="podman",
+        choices=["podman", "docker"],
+        help="compute driver (default: podman, rootless)",
+    )
+    p.set_defaults(func=cmd_start)
+    sub.add_parser("stop", help="stop the gateway").set_defaults(func=cmd_stop)
+    sub.add_parser("status", help="show gateway state").set_defaults(func=cmd_status)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

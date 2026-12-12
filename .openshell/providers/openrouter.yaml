@@ -1,0 +1,36 @@
+# Provider profile for OpenRouter, scoped to the binary this repo's image uses.
+#
+# A copy of the upstream `providers/openrouter.yaml` (OpenShell 0.1.12) with the
+# `binaries` entry changed from /usr/local/bin/opencode to the opencode binary
+# the agent image actually installs: `oc(1)` from the OpenCode 2.0 install
+# script, symlinked at /usr/bin/oc. A profile naming a path that does not exist
+# in the image matches nothing, and the model request is denied.
+#
+# Import it once per gateway (platform scope, so every workspace sees it):
+#
+#   openshell profile lint   -f .openshell/providers/openrouter.yaml
+#   openshell profile import -f .openshell/providers/openrouter.yaml --global
+#
+# Copy and edit this file rather than importing it unchanged.
+
+id: openrouter
+display_name: OpenRouter
+description: OpenRouter inference API
+category: inference
+inference_capable: true
+credentials:
+  - name: api_key
+    description: OpenRouter API key
+    env_vars: [OPENROUTER_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [api_key]
+endpoints:
+  - host: openrouter.ai
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/bin/oc]

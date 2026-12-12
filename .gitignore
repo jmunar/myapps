@@ -13,7 +13,7 @@ package-lock.json
 !tools/notes-vendor/package-lock.json
 test-results/
 
-# Python bytecode (scripts/osw)
+# Python bytecode (scripts/osw, scripts/osw-gateway)
 __pycache__/
 *.pyc
 
