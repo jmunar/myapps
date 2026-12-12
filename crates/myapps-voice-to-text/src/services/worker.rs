@@ -93,7 +93,6 @@ async fn process_next(pool: &SqlitePool, config: &Config) -> anyhow::Result<()> 
                 "Transcription complete"
             );
             notify::send(
-                pool,
                 config,
                 job.user_id,
                 "VoiceToText",
@@ -120,7 +119,6 @@ async fn process_next(pool: &SqlitePool, config: &Config) -> anyhow::Result<()> 
 
             tracing::warn!(job_id = job.id, error = %e, "Transcription failed");
             notify::send(
-                pool,
                 config,
                 job.user_id,
                 "VoiceToText",

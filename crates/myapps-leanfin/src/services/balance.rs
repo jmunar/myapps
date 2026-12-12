@@ -127,7 +127,7 @@ pub async fn check_reconciliation(
             diff,
         );
         tracing::warn!("{msg}");
-        myapps_core::services::notify::send(pool, config, account.user_id, "LeanFin", &msg).await;
+        myapps_core::services::notify::send(config, account.user_id, "LeanFin", &msg).await;
         return Ok(Some(msg));
     }
 

@@ -82,7 +82,6 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
                     account.id
                 );
                 myapps_core::services::notify::send(
-                    pool,
                     config,
                     account.user_id,
                     "LeanFin",
@@ -97,7 +96,6 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
 
             if days_until_expiry <= 7 {
                 myapps_core::services::notify::send(
-                    pool,
                     config,
                     account.user_id,
                     "LeanFin",
@@ -121,7 +119,6 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
                 Err(e) => {
                     tracing::error!("Account '{}': sync failed: {e:#}", account.bank_name);
                     myapps_core::services::notify::send(
-                        pool,
                         config,
                         account.user_id,
                         "LeanFin",
@@ -432,7 +429,6 @@ async fn sync_indexa_for_user(
                 tracing::error!("Indexa account '{}': sync failed: {e:#}", account.bank_name);
                 if notify {
                     myapps_core::services::notify::send(
-                        pool,
                         config,
                         account.user_id,
                         "LeanFin",
