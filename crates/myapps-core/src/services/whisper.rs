@@ -192,7 +192,9 @@ mod tests {
         let wav = dir.join("in.wav");
         let dropped = tokio::time::timeout(
             std::time::Duration::from_millis(200),
-            run_queued(&bin, "model", &wav),
+            // Not run_queued: the other test may hold the slot, and a run
+            // dropped while still queued starts no process to kill.
+            run_whisper(&bin, "model", &wav),
         )
         .await;
         assert!(dropped.is_err(), "the run should still be going at 200 ms");
