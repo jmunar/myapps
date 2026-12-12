@@ -45,10 +45,11 @@ openshell sandbox connect <name> --editor vscode
 1. OpenShell installed with a local gateway. The Docker (or rootless Podman)
    driver is the right fit: the VM driver's rootfs is memory-backed, which is a
    poor match for Rust `target/` directories.
-2. A container engine to build the agent image: Docker, or Podman. `osw` uses
-   Docker when it is on `PATH`, otherwise Podman; set `image.builder` and a
-   `localhost/…` `image.ref` to pin one (see [CPU and memory](#cpu-and-memory)
-   and the `image.*` keys in [the manifest](#the-manifest)).
+2. A container engine to build the agent image: Docker, or Podman (with the
+   user socket running, `systemctl --user enable --now podman.socket`). `auto`
+   uses the first of the two that works; on a Podman gateway set
+   `image.builder: podman` and a `localhost/…` `image.ref` — see
+   [Image builder](#image-builder).
 3. Provider instances for the model and GitHub. Providers keep the real
    credential outside the sandbox; the agent sees an opaque placeholder.
 
@@ -132,6 +133,37 @@ runs the sandbox supervisor with host networking and calls back to the
 gateway's bind port, so `-p 18080:8080` leaves the sandbox unable to reach the
 gateway even though the CLI connects fine.
 
+### Podman gateway
+
+OpenShell 0.1.12 treats Podman as an external isolation backend, and it asks
+for more than the Docker recipe does:
+
+- **Podman-flavoured gateway.** The 0.1.12 gateway tarball carries the Docker,
+  Kubernetes and VM drivers but not Podman; take `openshell-driver-podman` from
+  the release assets and install it in `~/.local/libexec/openshell`,
+  `/usr/libexec/openshell`, or next to the gateway binary. Select it with
+  `OPENSHELL_COMPUTE_DRIVER=podman` (the gateway logs `Using compute driver
+  driver=podman`).
+- **User Podman socket.** The driver talks to
+  `/run/user/<uid>/podman/podman.sock`; `systemctl --user enable --now
+  podman.socket` keeps it alive. `OPENSHELL_PODMAN_SOCKET` overrides the path.
+- **`guest_tls_ca`.** A TLS-enabled Podman gateway refuses to start without
+  `guest_tls_ca` under `[openshell.gateway]`; point it at the `ca.crt` the
+  same `generate-certs` run wrote. The Docker recipe does not need this.
+- **Launch signing.** Every Podman sandbox create fails with "Podman sandbox
+  launch authentication is required" unless the gateway finds a JWT signing
+  bundle: either `[openshell.gateway.gateway_jwt]` or the `jwt/` directory that
+  `generate-certs` writes under `OPENSHELL_LOCAL_TLS_DIR`. The container recipe
+  above does not set that variable, which is enough for Docker but not for
+  Podman.
+
+Point `osw` at the gateway with `OSW_OPENSHELL`, and set `image.builder: podman`
+plus a `localhost/…` `image.ref` so the image lands in Podman's store, which is
+the one a Podman gateway can see. If the engine drops the tag during a build
+(Podman ≥ 6 showed the image as `<none>:<none>` under a concurrent build),
+tag the resulting image ID explicitly: `podman tag <id>
+localhost/myapps-agent:dev`.
+
 ## First run
 
 ```bash
@@ -165,7 +197,7 @@ changed, it warns: filesystem, process and Landlock changes need a recreate
 | `osw export [branch]` | Download `.osw-export/worktree.patch` + `repo.bundle` to `~/osw-exports/` |
 | `osw forward <sandbox>` | Start `agent.forward` ports for a sandbox that is already running |
 | `osw shell [branch]` | Extra `bash -l` in the sandbox |
-| `osw check [branch]` | Run `make check` inside the sandbox |
+| `osw check [branch]` | Run `make check` inside the sandbox (`--sccache` to compile through the shared cache) |
 | `osw logs [branch]` | Sandbox logs (`--tail`, `--since 10m`) |
 | `osw policy [branch]` | Effective policy (`--generated` for the local file, `--lint`) |
 | `osw ls` | Sandboxes for this repo |
@@ -182,7 +214,7 @@ every mutation without running it; `--openshell PATH` selects a CLI binary.
 | `openshell.min_version` | Rejected by `doctor` if the CLI is older |
 | `workspace` | Checkout path inside the sandbox (`/sandbox/repo`) |
 | `image.ref/context/dockerfile` | Workload image and build context |
-| `image.builder` | `auto` (Docker if present, else Podman), `docker` or `podman` |
+| `image.builder` | `auto` (first working of Docker, Podman), `docker` or `podman` |
 | `image.cpu/memory` | Optional cgroup limits; omitted = host's full CPU/RAM |
 | `agent.command` | The agent process (`["opencode"]`) |
 | `agent.setup` | Commands run after clone, inside the sandbox |
@@ -221,13 +253,20 @@ npm, and the model host. Everything else is denied by default.
 ### Image builder
 
 `image.builder` selects the container engine that builds and inspects the agent
-image. `auto` (the default) uses Docker when it is on `PATH`, otherwise Podman,
-because a local OpenShell gateway defaults to the Docker driver; for a Docker
-gateway, building with Podman means the daemon cannot see the image. On a Podman
-gateway set `builder: podman` and name the image so Podman does not qualify it,
-for example `localhost/myapps-agent:dev`; a bare `myapps-agent:dev` becomes
-`docker.io/library/myapps-agent:dev`, which is not what the gateway looks up.
-`osw doctor` prints the selected builder and where the image was found.
+image. `auto` (the default) uses the first engine on `PATH` that answers
+`image ls` — Docker first, then Podman — so a Docker install that is not
+running falls through to Podman, and a host where `docker` is Podman's CLI shim
+still builds into Podman. Set `builder: podman` (or `docker`) to pin one.
+
+A Podman gateway and Docker do not share an image store, so on a Podman gateway
+also name the image without the Docker Hub qualification the daemon adds: use
+`localhost/myapps-agent:dev`, not a bare `myapps-agent:dev`. `image.context` is
+relative to the repo root and `image.dockerfile` is relative to that context;
+`osw doctor` prints the selected builder and whether the image was found.
+
+A Podman gateway also needs host pieces `osw` does not set up — the user
+Podman socket, the Podman-flavoured gateway, `guest_tls_ca` and a JWT signing
+bundle. See [Podman gateway](#podman-gateway).
 
 ### Port forwarding
 
@@ -400,18 +439,38 @@ Tested with the throwaway gateway (rebuilt from the recipe above):
 - traffic: `python3 -m http.server` inside the sandbox, `curl
   http://127.0.0.1:3006/` from the host → 200.
 
-### 2. Podman image builder (blocker for Podman) — done, untested on Podman
+### 2. Podman image builder — done
 
 `ensure_image()` and the `doctor` image check go through
 `container_builder()`, which honours `image.builder` (`auto` | `docker` |
-`podman`; `auto` picks Docker if on `PATH`, else Podman). The manifest, the
-"Prerequisites" section and the new "Image builder" section document it, and
-`doctor` prints the selected builder and whether the image is present.
+`podman`; `auto` picks the first engine that answers `image ls`). The manifest,
+"Prerequisites" and "Image builder" document it, and `doctor` prints the
+selected builder and whether the image is present.
 
-Still to verify on a real Podman gateway: `compute_driver = "podman"`, rootless
-socket enabled, `image.ref: localhost/myapps-agent:dev`, `builder: podman`,
-`osw up --no-attach`, and the supervisor reaching `host.openshell.internal:6379`
-under Podman.
+Tested on a rootless Podman gateway (6.2.1, netavark/pasta, its own state on
+`:8081`): `builder: podman` + `localhost/myapps-agent:dev` builds, `osw up
+--no-attach` creates the sandbox, clones from GitHub, runs setup, and `osw`'s
+own ssh-proxy tunnel returns HTTP 200 from a loopback server in the sandbox.
+
+Found while testing, all fixed or documented:
+
+- `image.dockerfile` was resolved from the repo root; the manifest's value is
+  relative to `image.context`. Docker only worked by falling back to a name
+  that happened to exist.
+- `exec_in` stripped `XDG_CONFIG_HOME`, so every `sandbox exec` failed and
+  `wait_ready` hung for its full timeout; it also inherited the host's
+  toolchain variables. It now passes only the OpenShell-side config.
+- A Podman gateway needs `guest_tls_ca` and a JWT signing bundle
+  (`OPENSHELL_LOCAL_TLS_DIR`) or every create fails. Both are in the
+  [Podman gateway](#podman-gateway) recipe.
+- Under two concurrent builds this Podman store dropped the final tag
+  (`<none>:<none>`); a finished rebuild kept it. A manual build followed by
+  `osw up` is the reliable order until that reproduces.
+
+Still unverified: the supervisor reaching `host.openshell.internal:6379` under
+Podman (no Redis in the trial). `osw check` now
+compiles without the shared cache unless given `--sccache`, because the
+sandbox's sccache pointer outlives whatever Redis existed when it was set.
 
 ### 3. Chase `delete_manual_account` (blocker for a green `make check`)
 

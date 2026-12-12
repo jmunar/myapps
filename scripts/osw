@@ -123,6 +123,7 @@ def exec_in(
     check: bool = True,
     capture: bool = False,
     timeout: int | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     argv: list[object] = ["sandbox", "exec", "-n", name]
     if tty:
@@ -131,6 +132,8 @@ def exec_in(
         argv.append("--no-login-shell")
     if workdir:
         argv += ["--workdir", workdir]
+    for key, value in (extra_env or {}).items():
+        argv += ["--env", f"{key}={value}"]
     argv += ["--", *cmd]
     # `sandbox exec` passes the CLI's environment into the sandbox. Hand it
     # only the OpenShell-side config: the CLI needs XDG_CONFIG_HOME to find the
@@ -583,9 +586,10 @@ def container_builder(image: dict) -> str:
     `image.builder` is `auto` (default), `docker` or `podman`. `auto` picks
     the first engine on `PATH` that answers `image ls`, because a local
     OpenShell gateway defaults to the Docker driver; a Docker binary that is
-    installed but not running falls through to Podman. An explicit value is
-    honoured even when the binary is missing, so the error names the real
-    problem instead of silently building with the other engine.
+    installed but not running falls through to Podman. That order also covers
+    a host where `docker` is Podman's CLI shim. An explicit value is honoured
+    even when the binary is missing, so the error names the real problem
+    instead of silently building with the other engine.
     """
     requested = str(image.get("builder") or "auto").strip().lower()
     if requested not in ("auto", "docker", "podman"):
@@ -621,8 +625,12 @@ def ensure_image(root: Path, manifest: dict, *, rebuild: bool) -> str:
     if p.returncode == 0 and not rebuild:
         return ref
 
-    dockerfile = root / str(image.get("dockerfile", ".openshell/agent.Dockerfile"))
-    context = root / str(image.get("context", ".openshell"))
+    # `dockerfile` is relative to the image's build context, which is itself
+    # repo-relative; both default to the `.openshell/` directory.
+    context = root / str(image.get("context") or ".openshell")
+    dockerfile = context / str(image.get("dockerfile") or "agent.Dockerfile")
+    if not context.is_dir():
+        die(f"image context not found: {context}")
     if not dockerfile.exists():
         die(f"image Dockerfile not found: {dockerfile}")
     say(f"building agent image {ref} with {builder}...")
@@ -734,6 +742,25 @@ def forward_ports(manifest: dict) -> list[str]:
     if os.environ.get("OSW_NO_FORWARD"):
         return []
     return [str(p) for p in (manifest.get("agent") or {}).get("forward") or []]
+
+
+def check_env(manifest: dict, *, sccache: bool) -> dict[str, str] | None:
+    """Per-command environment for `osw check`, or None to use the sandbox's.
+
+    The agent image sets `RUSTC_WRAPPER=sccache` with a remote Redis backend.
+    A shared cache is not reachable until Redis exists, and a check that is
+    failing on the cache must still be able to say whether the code is clean,
+    so `osw check` defaults to compiling in the sandbox itself and keeps the
+    shared cache only for the agent's own builds. `SCCACHE_REDIS_ENDPOINT` is
+    kept when the shared cache is requested so the sandbox's sccache talks to
+    the address the policy allows.
+    """
+    if not sccache:
+        return {"RUSTC_WRAPPER": ""}
+    endpoint = ((manifest.get("agent") or {}).get("env") or {}).get(
+        "SCCACHE_REDIS_ENDPOINT"
+    )
+    return {"SCCACHE_REDIS_ENDPOINT": str(endpoint)} if endpoint else None
 
 
 def cmd_up(args) -> int:
@@ -951,6 +978,7 @@ def cmd_check(args) -> int:
         ["make", "check"],
         workdir=ctx["workspace"],
         check=False,
+        extra_env=check_env(manifest, sccache=args.sccache),
     ).returncode
 
 
@@ -1180,6 +1208,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("check", help="run `make check` inside the sandbox")
     p.add_argument("branch", nargs="?")
+    p.add_argument(
+        "--sccache",
+        action="store_true",
+        help="compile through the shared sccache instead of plain rustc",
+    )
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("logs", help="show sandbox logs")
