@@ -92,6 +92,13 @@ the page renders:
 - *nucbox is asleep — it will be woken up; the first job takes about a minute
   longer.*
 
+The option exists because `Config::available_whisper_models()`, the list
+that both the upload and the retry handler validate against, gains `nucbox`
+when `WHISPER_REMOTE_URL` is set. Without that, both handlers would drop the
+value silently, and the upload would queue `base-q5_1`. A `nucbox` job that
+finds the URL unset (the variable was removed while jobs were queued) takes
+the local fallback below.
+
 Choosing a local model keeps today's behaviour exactly, for when Javier knows
 he wants the nucbox left alone.
 
@@ -256,9 +263,13 @@ New things for the nucbox play in `../infra/ansible/playbooks/site.yml`:
    `whisper.cpp-vulkan` or a git build in the style of `llama_cpp_git`), one
    model (`ggml-large-v3-turbo`, about 1.6 GB, a good speed/quality trade-off
    on an iGPU) and a systemd unit
-   `whisper-server --host 192.168.0.93 --port 8082 --convert -m …`, plus
-   ffmpeg.
-2. **An inference `llama-server` unit** on `192.168.0.93:8083` with the 7B
+   `whisper-server --host 0.0.0.0 --port 8082 --convert -m …` with
+   `Restart=on-failure`, plus ffmpeg. It binds to all addresses, not to
+   `192.168.0.93`: after a cold boot the unit can start before DHCP has
+   handed out that address, the bind fails, and every wake would fall back
+   to the odroid. Point 3 is what limits who can connect.
+2. **An inference `llama-server` unit** on port 8083 (same `0.0.0.0` bind and
+   restart policy) with the 7B
    model, separate from Javier's ad-hoc `llama-server-git` use. The odroid's
    `llama_server` role is binary-download based and aarch64. The nucbox
    already has `/usr/bin/llama-server` from the AUR package, so this is a unit
@@ -274,20 +285,25 @@ New things for the nucbox play in `../infra/ansible/playbooks/site.yml`:
 4. **`idle_poweroff` role**, a systemd timer every minute that runs one
    script:
    - If the box has an established connection on 8082 or 8083, or a session
-     of class `user` (`loginctl list-sessions -o json | jq 'any(.class ==
-     "user")'`), it touches `/run/idle-poweroff.stamp`. Counting any session
-     would never power off: `restic_backup` enables lingering for javier,
-     which keeps a `manager` session open, and a login screen adds a
-     `greeter` one.
+     of class `user` (`loginctl list-sessions --json=short | jq -e
+     'any(.class == "user")'`; `-o json` is ignored and prints the table), or
+     a running backup (`pgrep -x restic`), it touches
+     `/run/idle-poweroff.stamp`. Counting any session would never power off:
+     `restic_backup` enables lingering for javier, which keeps a `manager`
+     session open, and a login screen adds a `greeter` one.
+   - If any of those checks *fails* (not "false", but an error), it also
+     touches the stamp. A broken check keeps the box on; it never shuts it
+     down.
    - If that stamp is older than 20 minutes (it is created at boot, so a fresh
      boot always gets 20 minutes),
      `systemctl poweroff --check-inhibitors=yes`.
 
-   `--check-inhibitors=yes` makes the shutdown respect inhibitor locks, which
-   a desktop session, a running restic backup (wrap it in `systemd-inhibit`)
-   or anything else already takes. The default (`auto`) skips the check when
-   there's no TTY, which a timer never has. With this rule, Javier sitting at
-   the nucbox (or ssh'd into it) is never powered off under him.
+   The `user`-session check is what keeps Javier's work safe, at the desk or
+   over SSH. Inhibitor locks can't do that job: a KDE session holds only
+   delay locks and `handle-*` block locks, and neither stops a
+   `systemctl poweroff`. `--check-inhibitors=yes` is kept anyway, so that a
+   program that does take a shutdown block lock is respected. The default
+   (`auto`) skips the check without a TTY, which a timer never has.
 
    A one-minute sample misses short command-bar calls, which is fine: only
    the voice jobs woke the box, and they hold a connection for minutes.
@@ -302,6 +318,11 @@ also what `.env.example` and the test harness keep.
 | `WHISPER_REMOTE_URL` | `http://192.168.0.93:8082` | whisper-server on the nucbox; adds the `nucbox` model and the interactive fast path |
 | `LLAMA_REMOTE_URL` | `http://192.168.0.93:8083` | llama-server on the nucbox; used first for the command bar when up |
 | `REMOTE_WAKE_COMMAND` | `/usr/local/bin/wake nucbox --no-wait` | Command that sends the wake packet; split on whitespace, no shell. Unset: never wake, only use the nucbox when it happens to be up |
+
+They are set for the production instance only. `myapps-stage` runs on the
+same odroid as a separate process, so its `REMOTE_WHISPER_SLOT` can't see
+prod's jobs: a stage clip could queue behind a long prod transcription on
+whisper-server, and a stage voice job would wake the workstation.
 
 Per AGENTS.md, each variable lands in the five places at once:
 `.env.example`, `deploy/*.env.example`, the `deploy.sh` template, `cd.yml` (if
