@@ -92,12 +92,21 @@ the page renders:
 - *nucbox is asleep — it will be woken up; the first job takes about a minute
   longer.*
 
-The option exists because `Config::available_whisper_models()`, the list
-that both the upload and the retry handler validate against, gains `nucbox`
-when `WHISPER_REMOTE_URL` is set. Without that, both handlers would drop the
-value silently, and the upload would queue `base-q5_1`. A `nucbox` job that
-finds the URL unset (the variable was removed while jobs were queued) takes
-the local fallback below.
+The four call sites in `jobs.rs` (the upload form, the upload handler, the
+retry form and the retry handler) validate against
+`Config::available_whisper_models()`, which lists the `ggml-*.bin` files on
+disk. They switch to a small voice-crate helper that puts `nucbox` first when
+`WHISPER_REMOTE_URL` is set. Without it, both handlers would drop the value
+silently, and the upload would queue `base-q5_1`. The core function itself
+stays local-only, because two other callers rely on it naming real files:
+the command-bar mic takes `models.first()` as its local model, and
+`whisper_available()` decides whether whisper exists at all. A `nucbox` job
+that finds the URL unset (the variable was removed while jobs were queued)
+takes the local fallback below.
+
+When `REMOTE_WAKE_COMMAND` is unset, MyApps can't wake the box. The hint
+then reads *nucbox is off — this job will run on the odroid unless it is
+switched on*, and the worker probes once instead of waiting 180 s.
 
 Choosing a local model keeps today's behaviour exactly, for when Javier knows
 he wants the nucbox left alone.
@@ -113,10 +122,13 @@ the id of the job being waited for, and the list handler relabels that one
 
 ### Job detail and notification
 
-`model_used` says where the job ran. If the nucbox didn't come up, the job ran
-on the odroid with the default local model, and the push notification says so:
+`model_used` says where the job ran. If the nucbox didn't come up, or failed
+partway through, the job ran on the odroid with the default local model, and
+the push notification says which of the two happened:
 
 > Transcription complete: interview.m4a (412 s, on odroid — nucbox did not wake)
+
+> Transcription complete: interview.m4a (2210 s, on odroid — nucbox failed: connection reset)
 
 The existing **retry with a different model** form lists `nucbox` as one of
 the models, so a job that fell back can be sent to the nucbox again later.
@@ -175,8 +187,12 @@ belongs in core like `whisper.rs`.
   poll matters. `wake` sends nothing while the box still answers SSH, so a
   nucbox that is halfway through its idle power-off would otherwise never get
   the packet that brings it back. Magic packets to a running box are
-  harmless. It stores the state (`Asleep | Waking(job_id) | Up`) in a
-  `static` that the VoiceToText pages read.
+  harmless. While it waits, it keeps the job id in a `static
+  Mutex<Option<i64>>`, which the job list reads to relabel that row. The
+  awake/asleep hint on the upload page uses the cached `is_up`, not a stored
+  state, so it can't go stale when the box powers off. With
+  `REMOTE_WAKE_COMMAND` unset it probes once and returns, because nothing
+  would wake the box.
 
 Probing the *service* port, not SSH, matters: the box answers SSH well before
 whisper-server has loaded its model.
@@ -221,15 +237,20 @@ model == "nucbox":
         if wake_and_wait(WHISPER_REMOTE_URL, job.id, 180 s):
             text = transcribe_remote(...)      # holds REMOTE_WHISPER_SLOT
             if ok: model_used = "nucbox"; return
+            note = "nucbox failed: <error>"
             if error was not a connect error: break
-    model_used = default local model; note "nucbox did not wake"
+        else:
+            note = "nucbox did not wake"; break
+    model_used = default local model
     local path as today (ffmpeg + whisper-cli, holds WHISPER_SLOT)
 local model:
     as today
 ```
 
-`model_used` is updated in the same `UPDATE` that stores the result, so the
-row always names the machine and model that produced the text. The note in the
+`model_used` is updated in the same `UPDATE` that stores the result, both
+the `done` and the `failed` one, so the row always names the machine and
+model that actually ran. If a fallback run fails too, the row then says
+`base-q5_1`, not `nucbox`, so the retry form still offers `nucbox`. The note in the
 notification comes from the same branch. There's no new column and no
 migration.
 
@@ -392,7 +413,9 @@ Each phase ships on its own and is useful without the next one.
    http://192.168.0.93:8082/inference; do sleep 2; done)`. That measures
    packet-to-transcript, not packet-to-SSH, and doesn't give up after
    `wake`'s 120 s. Measure transcription speed against the odroid too, and
-   confirm two things the design relies on: whisper-server loads its model
+   confirm three things the design relies on: where `--convert` writes its
+   temporary WAV (the unit may need a writable `WorkingDirectory` or
+   `PrivateTmp`), whisper-server loads its model
    before it listens, and it serves one request at a time. Turn the
    steps into roles once the numbers justify it.
 2. **MyApps: command bar uses the nucbox LLM when it is up.** `services::nucbox::is_up`,
