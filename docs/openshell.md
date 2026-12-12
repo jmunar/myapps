@@ -31,6 +31,10 @@ gateway, not bind-mounted, so there is no live host worktree to keep in sync.
 - `down` refuses to delete a sandbox with uncommitted or unpushed work. Use
   `osw export` as the escape hatch.
 
+The clone is shallow (`--depth 50`). A checkout `up` finds is only ever
+re-seeded or left alone, never deleted; `down` never deletes the remote branch.
+See [Resumable `up`](#resumable-up) and [Export](#export) for the details.
+
 `worktree.sh` stays as-is for host-only work. It is not used by `osw`, and the
 two should not be mixed for the same branch: there is only one writer.
 
@@ -330,7 +334,7 @@ start over with `osw up --recreate <branch>`.
 | --- | --- |
 | `osw up [branch]` | Create/attach a sandbox and open a shell in the checkout, re-seeding a missing one (`--recreate`, `--rebuild`, `--no-forward`) |
 | `osw down [branch]` | Refuse dirty/unpushed, then delete the sandbox |
-| `osw export [branch]` | Download `.osw-export/worktree.patch` + `repo.bundle` to `~/osw-exports/` |
+| `osw export [branch]` | Download `.osw-export/worktree.patch` + `repo.bundle` to `~/osw-exports/` (see [Export](#export)) |
 | `osw forward <sandbox>` | Start `agent.forward` ports for a sandbox that is already running |
 | `osw shell [branch]` | Another shell in the sandbox (`--agent`: the manifest's command) |
 | `osw check [branch]` | Run `make check` inside the sandbox (`--sccache` to compile through the shared cache) |
@@ -341,6 +345,19 @@ start over with `osw up --recreate <branch>`.
 
 Global flags may appear before or after the subcommand: `--dry-run` prints
 every mutation without running it; `--openshell PATH` selects a CLI binary.
+
+### Export
+
+`export` saves two things, and only the patch is meant to be used: it applies
+with `git apply` to the branch's tip as the sandbox has it. The bundle is
+created with `--all`, which over a shallow clone is a bundle that `git clone`
+rejects ("remote did not send all necessary objects"). If you built commits in
+the sandbox that never reached the remote, `git fetch --unshallow` in
+`osw shell` first, or push the branch.
+
+`down` deletes the sandbox and its forwards, and says the remote branch is
+still there: delete it with `git push origin --delete` after the PR merges.
+`--force` skips the dirty/unpushed check.
 
 ## The manifest
 
@@ -492,6 +509,9 @@ osw-opened forwards.
 - One data directory per host: `osw-gateway start` refuses while another
   checkout's gateway runs on it, and `stop` is meant for the checkout that
   started it.
+- `scripts/osw-gateway install-units` is manual: it is a one-off per host, and
+  again if this checkout moves. The units are verified by a stop/start, not by
+  a real reboot.
 
 ## Troubleshooting
 
@@ -562,392 +582,3 @@ Copy three things: `openshell.yaml`, `.openshell/agent.Dockerfile` (or point
 `image.ref`, `agent.command`, and the network allowlist. Import a provider
 profile whose `binaries` name the paths in your image. Nothing in
 `scripts/osw` is myapps-specific.
-
-## Open work (next session)
-
-Status as of 2026-12-11. The design is validated end to end against a
-**throwaway** OpenShell gateway: sandbox creation, clone from origin, policy
-enforcement, `make check`, and a shared sccache. Nothing under `/tmp` is meant
-to survive, so start a clean session by setting up a real gateway, then work
-through the items below. Work in this order: items 1-3 are correctness blockers,
-4-6 reach a durable daily setup, 7 is the ship step.
-
-### What was validated
-
-- `osw up <branch>` creates a trixie agent sandbox, clones the branch from
-  `origin`, runs setup, and leaves it ready.
-- Network policy: `git ls-remote` was allowed; `https://example.com` was denied.
-- `make check` ran the whole workspace. Everything passed except one LeanFin
-  test (item 3).
-- sccache sharing: sandbox A populated Redis; sandbox B compiled with **100%
-  cache hits** (453 Rust, 179 C/C++, 14 assembler), 53s warm vs 94s cold.
-  Redis held 635 keys.
-- `osw policy --lint`, `osw doctor`, `osw up --no-attach`, `--recreate` and
-  `--dry-run` work.
-
-### Throwaway environment from the trial
-
-| Thing | Value |
-| --- | --- |
-| CLI | `/tmp/opencode/oshell/bin/openshell` (0.1.12, extracted from the release) |
-| Gateway | container `osw-gateway`, mTLS, `https://127.0.0.1:8080` |
-| Gateway state | `/tmp/opencode/openshell-gw/state` |
-| Supervisor binary | `/tmp/opencode/openshell-gw/openshell-supervisor` |
-| CLI config | `XDG_CONFIG_HOME=/tmp/opencode/openshell-config` |
-| Redis | container `sccache-redis`, `127.0.0.1:6379`, **RAM only, no volume** |
-| Sandboxes | `feat-osw-trial-4200`, `feat-cache-b-9435` |
-
-To resume that exact environment (only useful for debugging the open items):
-
-```bash
-export XDG_CONFIG_HOME=/tmp/opencode/openshell-config
-export XDG_DATA_HOME=/tmp/opencode/openshell-data
-export OPENSHELL_LOCAL_TLS_DIR=/tmp/opencode/openshell-gw/state/tls
-export OSW_OPENSHELL=/tmp/opencode/oshell/bin/openshell
-```
-
-When done, delete the sandboxes, `docker rm -f osw-gateway sccache-redis`, and
-remove `/tmp/opencode/{oshell,openshell-gw,openshell-config,openshell-data}`.
-
-### 1. Fix concurrent port forwarding (blocker) — done
-
-`openshell sandbox create --forward` hard-fails when the host port is taken, and
-`osw up` always passed `agent.forward` (`[3000]`). Forwarding now happens after
-create, in `start_forwards()`: a port already forwarded for another sandbox, or
-already bound on the host, is skipped with a warning instead of failing the run.
-`agent.forward` is empty in the default manifest (opt-in), which keeps sessions
-independent by default; `osw up --no-forward` and `OSW_NO_FORWARD=1` skip the
-list for one run, and `osw forward <sandbox>` starts it for a sandbox that is
-already running.
-
-Two traps were found while testing, both from `openshell forward start`:
-
-- It records the (sandbox, port) pair in `forward list` before binding. After
-  its tunnel dies, the entry stays and **every later `forward start` for that
-  pair hangs**; `forward stop` cannot clear it because the process is gone. This
-  is what made `osw up` hang for minutes even after the port was free. `osw` now
-  opens the ssh tunnel itself (through `openshell ssh-proxy`, the same path the
-  CLI uses) and keeps its own pid record under `~/.cache/osw/<repo>/<sandbox>/`.
-- `alive` in `forward list` is unreliable, so ownership is decided by which
-  process holds the socket (`ss -ltnp`), not by the listing.
-
-Reviewed later, three ownership bugs made that logic answer the wrong question:
-
-- The `ss` filter was `sport = :PORT` with a space, which `ss` never matches, so
-  an OpenShell forward was never recognised; `[::1]` listeners were not queried
-  at all. It is `sport = :PORT`, tried for both families.
-- The sandbox id was read from `/proc/<pid>/cmdline`, where an environment
-  variable does not live. It is read from `/proc/<pid>/environ`, and compared
-  with `sandbox list -o json` so a sandbox's own forward says "already
-  forwarded" instead of "held by another sandbox".
-- A tunnel another terminal's `osw` started for the same sandbox (no pid file in
-  this process) was treated as foreign. It is recognised by its `-F` pointing at
-  this sandbox's `ssh_config`.
-
-Entry syntax is `port` or `bind_host:port[:guest_host:guest_port]`, so a guest
-service somewhere other than `127.0.0.1:<same port>` can be reached.
-
-Tested with the throwaway gateway (rebuilt from the recipe above):
-
-- two sandboxes, `forward: [3000]`: B takes 3000; A starts with a warning and no
-  forward; a second `osw up B` says "already forwarded".
-- a foreign listener on 3001: skipped with a warning, no hang.
-- traffic: `python3 -m http.server` inside the sandbox, `curl
-  http://127.0.0.1:3006/` from the host → 200.
-
-### 2. Podman image builder — done
-
-`ensure_image()` and the `doctor` image check go through
-`container_builder()`, which honours `image.builder` (`auto` | `docker` |
-`podman`; `auto` picks the first engine that answers `image ls`). The manifest,
-"Prerequisites" and "Image builder" document it, and `doctor` prints the
-selected builder and whether the image is present.
-
-Tested on a rootless Podman gateway (6.2.1, netavark/pasta, its own state on
-`:8081`): `builder: podman` + `localhost/myapps-agent:dev` builds, `osw up
---no-attach` creates the sandbox, clones from GitHub, runs setup, and `osw`'s
-own ssh-proxy tunnel returns HTTP 200 from a loopback server in the sandbox.
-
-Found while testing, all fixed or documented:
-
-- `image.dockerfile` was resolved from the repo root; the manifest's value is
-  relative to `image.context`. Docker only worked by falling back to a name
-  that happened to exist.
-- `exec_in` stripped `XDG_CONFIG_HOME`, so every `sandbox exec` failed and
-  `wait_ready` hung for its full timeout; it also inherited the host's
-  toolchain variables. It now passes only the OpenShell-side config.
-- A Podman gateway needs `guest_tls_ca` and a JWT signing bundle
-  (`OPENSHELL_LOCAL_TLS_DIR`) or every create fails. Both are in the
-  [Podman gateway](#podman-gateway) recipe.
-- Under two concurrent builds this Podman store dropped the final tag
-  (`<none>:<none>`); a finished rebuild kept it. A manual build followed by
-  `osw up` is the reliable order until that reproduces.
-
-Still unverified: the supervisor reaching `host.openshell.internal:6379` under
-Podman (no Redis in the trial). `osw check` now
-compiles without the shared cache unless given `--sccache`, because the
-sandbox's sccache pointer outlives whatever Redis existed when it was set.
-
-### 3. `delete_manual_account` / a red `make check` in a sandbox — done
-
-The symptom was a phantom: one test failing with `405` and a different test
-name on each run. Two harness bugs were behind it, both fixed in
-`crates/myapps-test-harness`:
-
-- **`expect_success_by_default()`.** The harness panicked on any non-2xx
-  response, but dozens of tests deliberately provoke 4xx/3xx (validation
-  errors, unauthenticated requests, redirects). axum-test records that panic in
-  a thread-local that whichever test thread polls next picks up, so the message
-  ("got 405") was attributed to an unrelated test — the delete request itself
-  answered 303. Removed; `expect_failure()` still enforces failure where used.
-- **Binding the test server to `127.0.0.1`.** Once the masking panic was gone,
-  the real error appeared: roughly once per full run, a request to the test
-  server's ephemeral port failed with `tcp connect error: Permission denied`.
-  An OpenShell sandbox answers a Google-metadata-style probe on a `127.0.0.1`
-  port through a listener its own socket table does not show; a test server
-  that draws that port is unreachable. The harness now binds `127.0.0.2` (the
-  whole `127.0.0.0/8` block is loopback on Linux), which the sandbox never
-  touches.
-
-Verified: `cargo test --workspace` green on the host (32 suites) and in the
-Podman sandbox, and `osw check` (fmt, clippy, full test suite) green there.
-
-### 3a. `osw` must forward `XDG_CONFIG_HOME` into `sandbox exec` (fixed)
-
-`exec_in()` builds the exec environment from scratch (to keep the host env out
-of the sandbox). It dropped `XDG_CONFIG_HOME`, so the CLI could not find the
-selected gateway: every exec failed, and `wait_ready` retried until its timeout.
-That is what made `osw up` hang. `exec_in` now also passes the OpenShell-side
-variables (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `OPENSHELL_GATEWAY*`,
-`OPENSHELL_LOCAL_TLS_DIR`, `OPENSHELL_WORKSPACE`). `wait_ready` also bounds each
-probe with a 30s timeout so a hung exec fails fast instead of eating the budget.
-
-### 4. Make `up` resumable — done
-
-`up` used to attach to a sandbox left behind by an interrupted create and call
-it ready, even though `/sandbox/repo` did not exist. Every `up` now classifies
-the workspace first (`inspect_workspace`) and `prepare_workspace` re-runs
-`pre_setup`, `seed_repo` and `post_setup` when there is nothing to keep.
-
-- `missing` — no path, an empty directory, or a `.git` and nothing else — is
-  re-seeded, which is the interrupted-create case.
-- `foreign`, `broken` (a checkout `git status` cannot read), a checkout on a
-  different branch, and a detached HEAD (a rebase in progress) are **never**
-  deleted: `up` warns and leaves the work alone, exiting non-zero except for the
-  last two.
-- `git -C <dir> rev-parse` walks up to an enclosing repository, so the check
-  requires the work tree's top level to be the workspace itself; an empty
-  leftover directory was otherwise indistinguishable from a good checkout.
-
-Tested against the Podman throwaway gateway by mutating `/sandbox/repo` in
-`osw-podman-tes-c9e3` between runs: removed, empty, `.git` only, a stray file,
-cloned on `main`, detached HEAD and a commit with its tree object deleted; the
-healthy path re-runs nothing.
-
-### 5. Real gateway and providers — done (pending the model key and an interactive run)
-
-Nothing under `/tmp` remains: the throwaway Podman sandbox, its `:8081`
-gateway, the `/tmp/opencode/{oshell,podman-os,openshell-*}` trees and a
-`dockerd` left running from the 2026-12-11 trial (its deleted binary still
-held `:8080`) were removed.
-
-- **Installed.** `scripts/osw-gateway install` fetches the 0.1.12 CLI, gateway
-  and Podman driver from the release, verifies them against the published
-  SHA-256 lists and installs them under `~/.local`. The system installer was
-  not used; the scripted route keeps the gateway unprivileged.
-- **Gateway.** `scripts/osw-gateway start` runs the Podman driver on
-  `127.0.0.1:8080` with state under `~/.local/share/osw-gateway/`, registered
-  as the `local` gateway. `openshell status` reports connected, mTLS,
-  0.1.12.
-- **Profiles.** 0.1.12 ships **no** built-in provider profiles
-  (`provider list-profiles` is empty), so `github` and `openrouter` are
-  imported from [`.openshell/providers/`](../.openshell/providers/), copies of
-  the upstream 0.1.12 examples. The OpenRouter copy points `binaries` at
-  `/opt/opencode/bin/opencode`, the OpenCode 2 binary in this image; upstream's
-  `/usr/local/bin/opencode` is a symlink that OpenShell's policy matching
-  resolves to that path anyway.
-- **Providers.** `my-github` is created from `gh auth token`. `my-model`
-  was deleted when the profile moved to OpenCode 2's binary (the provider
-  stores the credential *and* the profile revision, so it has to be
-  re-created against the new profile). It needs `OPENROUTER_API_KEY`, which
-  the host does not have:
-
-  ```bash
-  OPENROUTER_API_KEY=… openshell provider create --name my-model --type openrouter --from-existing
-  ```
-
-  That error (`no existing local credentials/config found for provider type
-  'openrouter'`) means the variable was unset *or empty* for the command; it
-  is not a missing profile. A dummy value creates the provider (checked, then
-  deleted), so the profile and `--from-existing` lookup are known good.
-  `openshell provider create --name my-model --type openrouter --credential
-  OPENROUTER_API_KEY` is the same lookup with a clearer error when the
-  variable is empty.
-
-- **Doctor.** `osw doctor` checks `profiles` as well as `providers` and reports
-  gateway, providers, profiles and `agent.env_from` in one run.
-- **Still to do.** Create `my-model`, then run `osw up <branch>` interactively,
-  make a trivial change and run `/finish-development` inside the sandbox. The
-  push path depends on `my-github` plus the manifest's `git-receive-pack`
-  rule; the profile's `api.github.com` access stays read-only, which is enough
-  for `gh pr create`.
-
-### 5a. Bugs found on the first real session (fixed)
-
-A session on the durable gateway exposed a chain of `osw` bugs. All are fixed
-in `scripts/osw`; the sandbox then seeded, cloned, ran setup and started the
-agent.
-
-- **`sandbox exec` had no gateway.** `XDG_CONFIG_HOME` is unset on this host
-  (KDE uses `XDG_CONFIG_DIRS`), and `exec_in` passed only the variables that
-  were set, so every exec ran without it and the CLI answered "No active
-  gateway". `wait_ready` then retried for its full 300s against a sandbox that
-  was ready. The exec now always gets `XDG_CONFIG_HOME`, defaulted to
-  `~/.config`, where `gateway add` stored the gateway.
-- **A failed exec became `sandbox start`.** `start_if_needed` treated any
-  non-zero exec as "stopped" and started a sandbox Podman already had running,
-  which then sat in `Starting` until restarted. It now starts only when the
-  sandbox's phase is not `Ready`.
-- **`get_sandbox` confused "provisioning" with "absent".** `sandbox get`
-  answers an empty result for a name that is not listed, so `up` took the
-  attach path, skipped the seed and waited. It now lists names first, and `up`
-  creates the sandbox idempotently from the manifest's image before resuming
-  the checkout.
-- **Creating without `--from` gives the wrong image.** A bare
-  `sandbox create --name …` falls back to `nvcr.io/nvidia/base/ubuntu:24.04`,
-  which has no git, node or opencode: the clone failed with "git: command not
-  found" and nothing said the image was wrong. The resume create now passes
-  the same `--from`/`--policy`/`--env` as `up`.
-- **`attach` hid failures.** It discarded the agent's output and always printed
-  "sandbox is still running", so an agent that exited at once looked like a
-  hang. It now reports the exit code and output, and forwards `TERM` so the
-  TUI can draw.
-- **`attach` piped the TUI.** `exec_in` ran every command with
-  `capture_output=True`, the TTY attach included, so `openshell sandbox exec
-  --tty` saw a non-terminal, never went raw, and opencode drew into a pipe:
-  it was running (37 threads, no errors, no denies) and nothing reached the
-  screen, while Ctrl-C went to `osw` instead of opencode. `osw up` and
-  `osw shell` now inherit the terminal (`run(..., inherit_tty=True)`) and
-  treat Ctrl-C as a normal exit.
-- **The policy named symlinks, not binaries.** opencode starts and then talks
-  to `models.opencode.ai` (its model catalogue) and `registry.npmjs.org` (its
-  background plugin install). Both were denied: the policy matches the
-  kernel-resolved binary, and the rules only listed the symlinks. Fixed by
-  listing the resolved path; it no longer applies now the image ships
-  OpenCode 2 in `/opt/opencode`, but the rule stands.
-
-### 5b. The sandbox opens a shell, and OpenCode is 2.x
-
-Two changes to the same area, after a working session made them obvious:
-
-- **`osw up` opens a shell, not the agent.** `agent.command` is now
-  `["bash", "-l"]`, from `/sandbox/repo`. opencode is just an app on `PATH`
-  (`oc`, with `opencode` as an alias) and you start it when you want it. The
-  shell and `osw check` no longer share a terminal with a TUI, and nothing
-  pretends to "attach" to a running agent. `osw shell <branch> --agent` runs
-  the manifest command instead.
-- **The image ships OpenCode 2.** `npm install -g opencode-ai` only ever
-  installs OpenCode 1; that package's npm `latest` is frozen at **1.19.6**,
-  which is why the agent was so old — not a stale image. The image now takes
-  `@opencode/cli-linux-<arch>` (pinned `OPENCODE_VERSION=2.5.1`) into
-  `/opt/opencode` and installs bun (`BUN_VERSION`) beside it, which OpenCode 2
-  uses to fetch models and plugins.
-  - **`/opt` had to join `read_only`.** Landlock checks every path component;
-    without it every `oc` failed with "Permission denied".
-  - `model.binary`, the `opencode_models`/`model_api` binaries and the
-    OpenRouter profile now name `/opt/opencode/bin/opencode`; `npm_registry`
-    allows `/usr/local/bin/bun`.
-  - `my-model` was re-created from the new profile revision and still needs
-    `OPENROUTER_API_KEY`.
-
-Verified on the rebuilt image: `oc --version` is `opencode v2.5.1`, bun
-1.4.5, git 2.47.3; a fresh sandbox seeds, clones, runs setup, and `oc` opens
-the TUI at `/sandbox/repo` with no `DENIED` lines and no errors in its log.
-The OpenRouter call itself is still unproven.
-
-Two more findings from the same session:
-
-- **npm's audit POST was denied.** npm's background audit call, `POST
-  registry.npmjs.org/-/npm/v1/security/advisories/bulk`, was the last silent
-  retry. `access: read-only` expands to GET/HEAD/OPTIONS only, so
-  `npm_registry` spells the rules out and adds that one POST (kept: the image
-  still has npm).
-- **The git credential helper was configured twice.** `gh auth setup-git`
-  writes `credential.https://github.com.helper`, and the fallback helper
-  `osw` adds used a plain `git config`, which git refuses over multiple values
-  ("cannot overwrite multiple values with a single value"). It now uses
-  `--replace-all`.
-
-Not durable across reboot: the gateway has no systemd unit yet; run
-`scripts/osw-gateway start` after a reboot (item 6 territory, with Redis).
-
-### 6. Redis durability — decided: Redis, durable and started at boot
-
-The trial Redis held the cache in RAM with no volume and nothing started it
-after a reboot. Redis stays; S3/MinIO does not replace it (see
-[sccache](#sccache) for why). Implemented in `scripts/osw-gateway`:
-
-- `redis` runs `sccache-redis` with `-v sccache-redis-data:/data
-  --appendonly yes --appendfsync everysec --maxmemory 2gb
-  --maxmemory-policy allkeys-lru`, and recreates the container when those
-  flags change (a container keeps the command it was created with).
-- `install-units` installs `osw-gateway.service` and `osw-redis.service` as
-  `systemd --user` units, enables them, and the gateway wants redis.
-
-Verified on 2026-12-12 against the real gateway, a sandbox and a full
-stop/start of both units (everything here except a physical reboot):
-
-- A sandbox reached `host.openshell.internal` (198.18.0.3), `cargo check`
-  through `RUSTC_WRAPPER=sccache` took the cache from 5 to 1000 keys, and
-  `sccache --show-adv-stats` reported `Cache location redis, name:
-  redis://host.openshell.internal:6379` with 0 cache read/write errors. gcc
-  preprocess hits were 50%; rust hits were 0 only because the trial's entries
-  were gone.
-- `systemctl --user stop osw-gateway osw-redis` then `start` brought both back
-  with all 1000 keys, and a cold target dir checked in 35.6s.
-- A hand-started container with only `--appendonly yes` was recreated with the
-  full flags.
-
-Traps found while testing, fixed in `scripts/osw-gateway`:
-
-- `start` forks the gateway and exits, so the unit is `Type=forking`;
-  `Type=simple` ran `ExecStop` the moment `start` returned.
-- A `Type=oneshot` unit has no process for systemd to stop, so the stop waited
-  out `TimeoutStopSec` (90s) and SIGKILLed podman, skipping Redis's clean AOF
-  close. The unit now has `ExecStop=podman stop sccache-redis`; the data
-  survived the kill, but the unit reported `failed` after 90s.
-- `gateway.pid` was trusted without checking it names the gateway. A gateway
-  that died without `stop` (crashed, or SIGKILLed by systemd after the stop
-  timeout) left a pid that a later process reused, so `start` reported a healthy
-  gateway and exited 0. A pid now counts only while
-  `/proc/<pid>/cmdline` is the gateway; `start` clears a stale file and `stop`
-  never signals a stranger. Repro: write a `sleep`'s pid into `gateway.pid` in a
-  throwaway data dir, and `start` came back "already running" with the port
-  free.
-- Two checkouts of the script shared one data directory, so one could start a
-  gateway over another's state and `stop` it. `start` now refuses while a
-  gateway for that data directory runs.
-
-Not yet done: a real reboot (only the unit restart stands in for it), and
-nothing calls `install-units` automatically; it is a one-off per host, and
-again if this checkout moves.
-
-`redis` also takes `--name`, `--volume` and `--port` (the container name in
-`osw doctor` is still hard-coded), which is how the drift case was tested
-without touching the real cache.
-
-### 7. Teardown and ship
-
-- Test `osw down` with clean and dirty work; test `osw export` then
-  `osw down --force`.
-- Remove the throwaway gateway, sandboxes and Redis.
-- Commit on a branch, update docs for any behavior that changed, and open the
-  PR. The version stays a patch bump: `CD` requires a version higher than the
-  last tag, and a minor bump is a separate decision from shipping this.
-
-Current files for this work: `openshell.yaml`, `.openshell/agent.Dockerfile`,
-`.openshell/providers/`, `scripts/osw`, `scripts/osw-gateway`, this document,
-plus the `.gitignore`/`AGENTS.md` entries. The
-agent image is `localhost/myapps-agent:dev`; it is built on `rust:1-trixie` for
-the Make 4.4.1 workaround, includes sccache 0.15.0, OpenCode 2 (`oc`) and bun.
-
