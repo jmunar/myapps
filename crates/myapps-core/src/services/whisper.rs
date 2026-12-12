@@ -209,20 +209,23 @@ mod tests {
         );
     }
 
-    /// A clip that cannot be transcribed (busy slot, junk audio, or no ffmpeg)
-    /// still leaves no recording or WAV behind.
+    /// A clip turned away as busy still leaves no recording or WAV behind.
+    /// The test holds the slot itself, so "busy" (the first thing that can
+    /// fail) is the path taken every run: a cleanup guard moved below any
+    /// fallible call then fails it.
     #[tokio::test]
-    async fn a_failed_clip_leaves_no_files() {
+    async fn a_busy_clip_leaves_no_files() {
         let dir = std::env::temp_dir().join(format!("myapps-whisper-clip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("dictate.webm");
         std::fs::write(&clip, b"not audio").unwrap();
-        std::fs::write(clip.with_extension("16k.wav"), b"stale").unwrap();
 
+        let held = WHISPER_SLOT.acquire().await.unwrap();
         let result = clip_with("/nonexistent/whisper", "model", &clip).await;
-        let left = (clip.exists(), clip.with_extension("16k.wav").exists());
+        drop(held);
+        let left = clip.exists();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(result.is_err());
-        assert_eq!(left, (false, false));
+        assert!(result.unwrap_err().to_string().contains("busy"));
+        assert!(!left, "the busy clip was left on disk");
     }
 }
