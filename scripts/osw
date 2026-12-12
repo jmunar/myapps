@@ -37,6 +37,8 @@ from pathlib import Path
 import yaml
 
 MANIFEST_NAME = "openshell.yaml"
+# Must match REDIS_NAME in scripts/osw-gateway, which starts the container.
+REDIS_CONTAINER = "sccache-redis"
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "osw"
 
 DRY = False
@@ -1457,6 +1459,26 @@ def cmd_doctor(args) -> int:
         print(f"  {key}: {'set' if present else 'MISSING'}")
         if not present:
             warnings.append(f"agent.env_from needs {key} on the host")
+
+    say("sccache")
+    endpoint = ((manifest.get("agent") or {}).get("env") or {}).get(
+        "SCCACHE_REDIS_ENDPOINT"
+    )
+    if not endpoint:
+        print("  no SCCACHE_REDIS_ENDPOINT: each sandbox caches on its own disk")
+    elif "host.openshell.internal:" in str(endpoint):
+        # The sandbox's sccache keeps this pointer after `down`, so an absent
+        # redis is a silent fallback to the local cache, not an error.
+        up = run(["podman", "container", "inspect", "-f", "{{.State.Running}}",
+                  "sccache-redis"], check=False, capture=True).stdout.strip()
+        print(f"  shared: {REDIS_CONTAINER} on the host: {'running' if up == 'true' else 'NOT running'}")
+        if up != "true":
+            warnings.append(
+                f"{REDIS_CONTAINER} is not running; sandboxes build from their own "
+                "disk cache only (scripts/osw-gateway redis)"
+            )
+    else:
+        print(f"  shared: {endpoint}")
 
     say("")
     for msg in warnings:

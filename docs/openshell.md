@@ -175,12 +175,20 @@ and keeps the flags that make it work:
 | `scripts/osw-gateway start` | Generate TLS on first run, write the gateway config, start the gateway on `127.0.0.1:8080` (`--driver podman` by default) |
 | `scripts/osw-gateway stop` | Stop the gateway it started |
 | `scripts/osw-gateway status` | Whether it runs, and `openshell status` |
+| `scripts/osw-gateway redis` | Start the shared sccache Redis on `127.0.0.1:6379` with a volume and AOF (see [sccache](#sccache)) |
+| `scripts/osw-gateway install-units` | Install and enable `systemd --user` units so the gateway and Redis start at boot |
 
 State lives in `~/.local/share/osw-gateway/` (`state/`, `config/`,
 `gateway.log`, `gateway.pid`). The script refuses to start while another
 process holds 8080, so a leftover `docker-proxy` is named instead of silently
-shadowing the gateway. It has no systemd unit: it survives a reboot only if
-you run `start` again (or wrap it in a user unit).
+shadowing the gateway.
+
+Nothing starts at boot on its own. `install-units` writes
+`~/.config/systemd/user/osw-gateway.service` and `osw-redis.service` (both
+calling this script with its absolute path), enables them, and the gateway's
+unit wants redis so the first sandbox of the day already has a cache. A user
+unit still stops at logout unless the user's manager lingers: `sudo loginctl
+enable-linger <user>` keeps both running.
 
 The installed CLI goes to `~/.local/bin/openshell`. A shell opened before
 `install` does not have that directory on `PATH`, so `openshell …` fails there
@@ -193,6 +201,42 @@ Keep the published port equal to the container port (8080). The Docker driver
 runs the sandbox supervisor with host networking and calls back to the
 gateway's bind port, so `-p 18080:8080` leaves the sandbox unable to reach the
 gateway even though the CLI connects fine.
+
+### sccache
+
+The agent image compiles through `sccache` with a **Redis backend shared by
+every sandbox**: each sandbox runs its own daemon (local disk caches must not
+be shared: "multiple concurrent servers will race"), and hits land in one
+Redis on the host, reachable as `host.openshell.internal:6379`. The trial made
+a second sandbox compile with 100% cache hits, 53s against 94s cold.
+
+```bash
+scripts/osw-gateway redis          # sccache-redis, AOF on the sccache-redis-data volume
+scripts/osw-gateway install-units  # and it comes back on reboot
+```
+
+`redis` runs `sccache-redis` from `docker.io/library/redis:8-alpine` with
+`--appendonly yes --appendfsync everysec --maxmemory 2gb
+--maxmemory-policy allkeys-lru`, the volume on `/data`. A container keeps the
+command it was created with, so the command compares the running container's
+`Config.Cmd` and recreates it when the flags above change (`podman start`
+cannot add `--appendonly` to an existing container).
+
+Redis serves the cache from memory under `maxmemory`, and `allkeys-lru` evicts
+old entries instead of failing writes. That is a bounded cost and cheaper than
+the object-store alternative: sccache's S3 backend (MinIO or any S3) puts one
+object per cache entry, which is tens of thousands of small files on disk and
+materially more RAM for the server, plus a bucket to pre-create because
+sccache's `--max-idle` check creates one and a container cannot. Revisit S3
+only when the cache has to be shared across machines, or has outgrown the
+memory you want to give it.
+
+The pointer lives in `agent.env` (`SCCACHE_REDIS_ENDPOINT`) and outlives the
+Redis container: with Redis down, sccache falls back to the sandbox's own disk
+cache (the image sets `SCCACHE_CACHE_SIZE=5G`) rather than failing the build.
+`osw doctor` reports whether the container is running, and `osw check` strips
+`RUSTC_WRAPPER` unless given `--sccache`, so a check that fails never does so
+because of the cache.
 
 ### Podman gateway
 
@@ -224,6 +268,11 @@ the one a Podman gateway can see. If the engine drops the tag during a build
 (Podman ≥ 6 showed the image as `<none>:<none>` under a concurrent build),
 tag the resulting image ID explicitly: `podman tag <id>
 localhost/myapps-agent:dev`.
+
+The shared sccache Redis runs on the same rootless Podman as the gateway
+(`scripts/osw-gateway redis`, which calls `podman run … -p
+127.0.0.1:6379:6379`); a Docker-daemon gateway on the same host can still
+reach it on `127.0.0.1`.
 
 ## First run
 
@@ -282,7 +331,7 @@ start over with `osw up --recreate <branch>`.
 | `osw logs [branch]` | Sandbox logs (`--tail`, `--since 10m`) |
 | `osw policy [branch]` | Effective policy (`--generated` for the local file, `--lint`) |
 | `osw ls [--json]` | Sandboxes for this repo (`--json` when piping: the CLI's table prints nothing to a pipe) |
-| `osw doctor` | Preflight checks |
+| `osw doctor` | Preflight checks (CLI, policy, image, gateway, providers, sccache) |
 
 Global flags may appear before or after the subcommand: `--dry-run` prints
 every mutation without running it; `--openshell PATH` selects a CLI binary.
@@ -785,16 +834,49 @@ Two more findings from the same session:
 Not durable across reboot: the gateway has no systemd unit yet; run
 `scripts/osw-gateway start` after a reboot (item 6 territory, with Redis).
 
-### 6. Redis durability
+### 6. Redis durability — decided: Redis, durable and started at boot
 
-The trial Redis holds the cache in RAM with no volume. Choose one:
+The trial Redis held the cache in RAM with no volume and nothing started it
+after a reboot. Redis stays; S3/MinIO does not replace it (see
+[sccache](#sccache) for why). Implemented in `scripts/osw-gateway`:
 
-- Redis: `-v sccache-redis-data:/data --appendonly yes --maxmemory 2gb
-  --maxmemory-policy allkeys-lru`; or
-- MinIO/S3 if the shared cache will outgrow the RAM you want to give it.
+- `redis` runs `sccache-redis` with `-v sccache-redis-data:/data
+  --appendonly yes --appendfsync everysec --maxmemory 2gb
+  --maxmemory-policy allkeys-lru`, and recreates the container when those
+  flags change (a container keeps the command it was created with).
+- `install-units` installs `osw-gateway.service` and `osw-redis.service` as
+  `systemd --user` units, enables them, and the gateway wants redis.
 
-Re-run the two-sandbox proof after the change: second `cargo check` should hit
-the cache and `redis-cli dbsize` should stay non-zero across a restart.
+Verified on 2026-12-12 against the real gateway, a sandbox and a full
+stop/start of both units (everything here except a physical reboot):
+
+- A sandbox reached `host.openshell.internal` (198.18.0.3), `cargo check`
+  through `RUSTC_WRAPPER=sccache` took the cache from 5 to 1000 keys, and
+  `sccache --show-adv-stats` reported `Cache location redis, name:
+  redis://host.openshell.internal:6379` with 0 cache read/write errors. gcc
+  preprocess hits were 50%; rust hits were 0 only because the trial's entries
+  were gone.
+- `systemctl --user stop osw-gateway osw-redis` then `start` brought both back
+  with all 1000 keys, and a cold target dir checked in 35.6s.
+- A hand-started container with only `--appendonly yes` was recreated with the
+  full flags.
+
+Traps found while testing, fixed in `scripts/osw-gateway`:
+
+- `start` forks the gateway and exits, so the unit is `Type=forking`;
+  `Type=simple` ran `ExecStop` the moment `start` returned.
+- A `Type=oneshot` unit has no process for systemd to stop, so the stop waited
+  out `TimeoutStopSec` (90s) and SIGKILLed podman, skipping Redis's clean AOF
+  close. The unit now has `ExecStop=podman stop sccache-redis`; the data
+  survived the kill, but the unit reported `failed` after 90s.
+
+Not yet done: a real reboot (only the unit restart stands in for it), and
+nothing calls `install-units` automatically; it is a one-off per host, and
+again if this checkout moves.
+
+`redis` also takes `--name`, `--volume` and `--port` (the container name in
+`osw doctor` is still hard-coded), which is how the drift case was tested
+without touching the real cache.
 
 ### 7. Teardown and ship
 

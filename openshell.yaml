@@ -56,7 +56,9 @@ agent:
     RUSTUP_HOME: /usr/local/rustup
     CARGO_HOME: /home/sandbox/.cargo
     PATH: /usr/local/cargo/bin:/home/sandbox/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-    # sccache: per-sandbox daemon, shared Redis backend.
+    # sccache: one daemon per sandbox, sharing one Redis on the host.
+    # `scripts/osw-gateway redis` starts it (AOF on a volume, 2 GB LRU);
+    # `scripts/osw-gateway install-units` brings it back after a reboot.
     RUSTC_WRAPPER: sccache
     CARGO_INCREMENTAL: "0"
     SCCACHE_DIR: /home/sandbox/.cache/sccache

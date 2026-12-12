@@ -12,6 +12,10 @@ Docker daemon.
     osw-gateway start       Write the config and run the gateway (idempotent)
     osw-gateway stop        Stop the gateway this script started
     osw-gateway status      Gateway state as `openshell status` reports it
+    osw-gateway redis       Run the shared sccache Redis with a volume (idempotent)
+    osw-gateway install-units
+                            Install systemd --user units so the gateway and
+                            redis come back after a reboot
 
 After `start`, register the gateway once with the CLI:
 
@@ -23,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -36,6 +41,7 @@ from pathlib import Path
 VERSION = "0.1.12"
 RELEASE = f"https://github.com/ai-openshell/openshell/releases/download/v{VERSION}"
 PORT = 8080
+PORT_REDIS = 6379
 ASSETS = {
     "openshell": "openshell-x86_64-unknown-linux-musl.tar.gz",
     "openshell-gateway": "openshell-gateway-x86_64-unknown-linux-gnu.tar.gz",
@@ -48,11 +54,37 @@ CHECKSUMS = {
     "openshell-driver-podman": "openshell-checksums-sha256.txt",
 }
 
+# The shared sccache backend the sandboxes reach as host.openshell.internal.
+REDIS_NAME = "sccache-redis"
+REDIS_IMAGE = "docker.io/library/redis:8-alpine"
+REDIS_ARGS = [
+    "redis-server",
+    "--appendonly",
+    "yes",
+    "--appendfsync",
+    "everysec",
+    "--maxmemory",
+    "2gb",
+    # allkeys-lru so a full cache evicts instead of failing writes the way
+    # noeviction would, which sccache reports as a write error per entry.
+    "--maxmemory-policy",
+    "allkeys-lru",
+]
+
 BIN = Path.home() / ".local" / "bin"
 LIBEXEC = Path.home() / ".local" / "libexec" / "openshell"
 DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "osw-gateway"
 STATE = DATA / "state"
 CONFIG = DATA / "config"
+REDIS_VOLUME = f"{REDIS_NAME}-data"
+# The units call this script with an absolute path: systemd does not know
+# `osw-gateway` is on PATH.
+SELF = Path(__file__).resolve()
+UNITS = (
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    / "systemd"
+    / "user"
+)
 
 
 def say(msg: str) -> None:
@@ -241,6 +273,132 @@ def cmd_status(args) -> int:
     return subprocess.run(["openshell", "status"], env=env).returncode
 
 
+def cmd_redis(args) -> int:
+    """Run the shared sccache Redis, restarting it only if its config changed."""
+    name = args.name
+    volume = args.volume
+    if shutil.which("podman") is None:
+        die("podman not found; the redis container needs it")
+    want = [
+        "podman",
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--restart=unless-stopped",
+        "-p",
+        f"127.0.0.1:{args.port}:{PORT_REDIS}",
+        "-v",
+        f"{volume}:/data",
+        REDIS_IMAGE,
+        *REDIS_ARGS,
+    ]
+    have = subprocess.run(
+        ["podman", "container", "inspect", name, "-f", "{{json .Config.Cmd}}"],
+        capture_output=True,
+        text=True,
+    )
+    if have.returncode == 0:
+        try:
+            same = json.loads(have.stdout) == REDIS_ARGS
+        except json.JSONDecodeError:
+            same = False
+        if same:
+            subprocess.run(["podman", "start", name], check=False,
+                           capture_output=True)
+            say(f"{name} already configured (127.0.0.1:{args.port})")
+            return 0
+        # A container keeps the command it was created with: `podman start`
+        # cannot add --appendonly, so a changed configuration has to be recreated.
+        say(f"reconfiguring {name}...")
+        subprocess.run(["podman", "rm", "-f", name], check=True,
+                       capture_output=True)
+    subprocess.run(want, check=True, capture_output=True)
+    say(f"{name} running on 127.0.0.1:{args.port}, volume {volume}")
+    return 0
+
+
+GATEWAY_UNIT = """\
+[Unit]
+Description=OpenShell gateway for osw workspaces
+{Wants}
+After=network-online.target
+
+[Service]
+# `start` forks the gateway into the background and exits, so simple would see
+# the main process end and run ExecStop straight away.
+Type=forking
+ExecStart={self} start
+ExecStop={self} stop
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+"""
+
+REDIS_UNIT = """\
+[Unit]
+Description=Shared sccache Redis for osw sandboxes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={self} redis
+# oneshot has no process for systemd to stop, so without this the stop waits
+# out TimeoutStopSec and SIGKILLs podman, which skips Redis's clean AOF close.
+ExecStop=podman stop {REDIS_NAME}
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def cmd_install_units(args) -> int:
+    """Write and enable the systemd --user units, so a reboot loses nothing.
+
+    Neither the gateway nor redis was started at boot: the gateway is an
+    ordinary process `osw-gateway start` leaves running, and the cache lived
+    only in RAM. The units are generated from this script's own paths, so a
+    moved checkout or data dir just needs `install-units` again.
+    """
+    units = {
+        "osw-redis.service": REDIS_UNIT.format(self=SELF, REDIS_NAME=REDIS_NAME),
+        # Start redis first so the first sandbox's sccache already has a backend.
+        # It is only an ordering hint: sccache falls back to its local cache
+        # when redis is down, so a slow redis container cannot block the
+        # gateway.
+        "osw-gateway.service": GATEWAY_UNIT.format(
+            self=SELF, Wants="Wants=osw-redis.service"
+        ),
+    }
+    for name, text in units.items():
+        path = UNITS / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.read_text() == text:
+            print(f"unchanged {path}")
+        else:
+            path.write_text(text)
+            say(f"wrote {path}")
+    if shutil.which("systemctl") is None:
+        say("systemctl not found; enable the units by hand")
+        return 0
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    # __name__ is this script, not osw: no repo is needed for a reboot-safe host.
+    p = subprocess.run(
+        ["systemctl", "--user", "enable", *units],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        die(f"systemctl --user enable failed:\n{p.stderr.strip()}")
+    say(
+        "enabled at boot. To keep the user bus after a logout too (the gateway "
+        "and redis run while you are logged in):\n"
+        f"  sudo loginctl enable-linger {os.getlogin()}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="osw-gateway", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -256,6 +414,14 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_start)
     sub.add_parser("stop", help="stop the gateway").set_defaults(func=cmd_stop)
     sub.add_parser("status", help="show gateway state").set_defaults(func=cmd_status)
+    p = sub.add_parser("redis", help="run the shared sccache Redis with a durable volume")
+    p.add_argument("--name", default=REDIS_NAME, help=f"container name (default {REDIS_NAME})")
+    p.add_argument("--volume", default=REDIS_VOLUME, help=f"data volume (default {REDIS_VOLUME})")
+    p.add_argument("--port", default=PORT_REDIS, type=int, help=f"host port (default {PORT_REDIS})")
+    p.set_defaults(func=cmd_redis)
+    sub.add_parser(
+        "install-units", help="install systemd --user units to start both at boot"
+    ).set_defaults(func=cmd_install_units)
     args = parser.parse_args(argv)
     return args.func(args)
 
