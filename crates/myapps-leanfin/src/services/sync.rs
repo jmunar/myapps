@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use jiff::{ToSpan, Zoned};
 use sqlx::SqlitePool;
 
 use super::super::settings::{self, EnableBankingCredentials};
@@ -15,6 +15,18 @@ pub struct SyncResult {
     pub accounts_skipped: u64,
     pub errors: Vec<String>,
     pub reconciliation_warnings: Vec<String>,
+}
+
+/// Days from `now` to a stored `YYYY-MM-DD HH:MM:SS` expiry; 0 when unreadable,
+/// so a bad value reads as expired rather than as valid forever.
+fn days_until(expires: &str, now: &str) -> i64 {
+    match (
+        expires.parse::<jiff::civil::DateTime>(),
+        now.parse::<jiff::civil::DateTime>(),
+    ) {
+        (Ok(e), Ok(n)) => n.until(e).map(|s| s.get_days()).unwrap_or(0).into(),
+        _ => 0,
+    }
 }
 
 pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
@@ -38,7 +50,7 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
     }
 
     let mut total_new = 0u64;
-    let now = Utc::now().naive_utc();
+    let now = myapps_core::auth::now();
 
     for (user_id, user_accounts) in &by_user {
         let creds = match settings::get_credentials(pool, config, *user_id).await {
@@ -52,7 +64,7 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
         };
 
         for account in user_accounts {
-            let days_until_expiry = (account.session_expires_at - now).num_days();
+            let days_until_expiry = days_until(&account.session_expires_at, &now);
 
             if days_until_expiry <= 0 {
                 tracing::warn!(
@@ -217,8 +229,8 @@ async fn sync_account(
     .await?;
 
     let lookback_days = lookback_override.unwrap_or(if has_transactions { 5 } else { 90 });
-    let date_from = (Utc::now() - Duration::days(lookback_days))
-        .format("%Y-%m-%d")
+    let date_from = (Zoned::now() - lookback_days.days())
+        .strftime("%Y-%m-%d")
         .to_string();
 
     let transactions =
@@ -470,10 +482,10 @@ async fn run_for_user_inner(
             Default::default()
         });
 
-        let now = Utc::now().naive_utc();
+        let now = myapps_core::auth::now();
 
         for account in &accounts {
-            let days_until_expiry = (account.session_expires_at - now).num_days();
+            let days_until_expiry = days_until(&account.session_expires_at, &now);
 
             if days_until_expiry <= 0 {
                 result.accounts_skipped += 1;

@@ -1,14 +1,12 @@
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use jiff::{ToSpan, Zoned};
 use sqlx::SqlitePool;
 
 use myapps_core::registry::delete_user_app_data;
 
 /// Format a date relative to today: `days_ago(0)` = today, `days_ago(5)` = 5 days ago.
 fn days_ago(n: i64) -> String {
-    (Utc::now() - Duration::days(n))
-        .format("%Y-%m-%d")
-        .to_string()
+    myapps_core::clock::days_ago(n)
 }
 
 pub async fn run(
@@ -18,8 +16,8 @@ pub async fn run(
 ) -> Result<()> {
     delete_user_app_data(pool, app, user_id).await?;
 
-    let expires_in_6m = (Utc::now() + Duration::days(180))
-        .format("%Y-%m-%dT00:00:00Z")
+    let expires_in_6m = (Zoned::now() + 180.days())
+        .strftime("%Y-%m-%dT00:00:00Z")
         .to_string();
 
     // Create two bank accounts
@@ -632,15 +630,16 @@ async fn seed_bank_txns_with_snapshots(
     prefix: &str,
     final_balance: f64,
 ) -> Result<u64> {
-    use chrono::NaiveDate;
+    use jiff::civil::Date;
+    use jiff::{ToSpan, Zoned};
 
     // Sort transactions by date ascending
     #[allow(clippy::type_complexity)]
-    let mut sorted: Vec<(NaiveDate, usize, f64, &str, &str, &str, Option<&str>)> = txns
+    let mut sorted: Vec<(Date, usize, f64, &str, &str, &str, Option<&str>)> = txns
         .iter()
         .enumerate()
         .filter_map(|(i, (date, amount, currency, desc, cp))| {
-            NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            date.parse::<Date>()
                 .ok()
                 .map(|d| (d, i, *amount, *date, *currency, *desc, *cp))
         })
@@ -652,21 +651,20 @@ async fn seed_bank_txns_with_snapshots(
     }
 
     let first_date = sorted.first().unwrap().0;
-    let today = chrono::Utc::now().naive_utc().date();
+    let today = Zoned::now().date();
 
     // Create daily snapshot dates from first txn date to today
-    let mut snapshot_dates: Vec<NaiveDate> = Vec::new();
+    let mut snapshot_dates: Vec<Date> = Vec::new();
     let mut d = first_date;
     while d <= today {
         snapshot_dates.push(d);
-        d += chrono::Duration::days(1);
+        d += 1.day();
     }
 
     // Compute balance at each snapshot date by walking backwards from final_balance.
     // final_balance is the balance "now" (after all transactions).
     // Subtract transactions from today backwards to get earlier balances.
-    let mut balance_at: std::collections::HashMap<NaiveDate, f64> =
-        std::collections::HashMap::new();
+    let mut balance_at: std::collections::HashMap<Date, f64> = std::collections::HashMap::new();
     let mut bal = final_balance;
     // Walk from today backwards; at each snapshot date, record the balance,
     // then subtract any transactions on that date (to get the balance before them).
@@ -684,7 +682,7 @@ async fn seed_bank_txns_with_snapshots(
     // A transaction is linked to the snapshot of its booking date.
     let mut count = 0u64;
     for &sd in &snapshot_dates {
-        let date_str = sd.format("%Y-%m-%d").to_string();
+        let date_str = sd.strftime("%Y-%m-%d").to_string();
         let timestamp = format!("{date_str}T06:00:00Z"); // simulate 6AM sync
         let snap_balance = balance_at[&sd];
 

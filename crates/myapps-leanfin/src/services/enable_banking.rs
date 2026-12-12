@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{Duration, Utc};
+use jiff::{Timestamp, ToSpan, Zoned};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -15,7 +15,7 @@ fn make_jwt(creds: &EnableBankingCredentials) -> Result<String> {
     let key =
         EncodingKey::from_rsa_pem(creds.key_pem.as_bytes()).context("invalid RSA private key")?;
 
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let claims = JwtClaims {
         iss: "enablebanking.com".into(),
         aud: "api.enablebanking.com".into(),
@@ -247,8 +247,8 @@ pub async fn start_auth(
     state: &str,
     valid_days: i64,
 ) -> Result<AuthResponse> {
-    let valid_until = (Utc::now() + Duration::days(valid_days))
-        .format("%Y-%m-%dT00:00:00Z")
+    let valid_until = (Zoned::now() + valid_days.days())
+        .strftime("%Y-%m-%dT00:00:00Z")
         .to_string();
 
     let body = AuthRequest {
@@ -475,7 +475,7 @@ pub async fn apply_reauth_session(
     user_id: i64,
     reauth_account_id: i64,
     session_id: &str,
-    expires_at: chrono::NaiveDateTime,
+    expires_at: String,
     accounts: &[SessionAccount],
 ) -> u64 {
     let mut updated = 0u64;
@@ -494,7 +494,7 @@ pub async fn apply_reauth_session(
                 )
                 .bind(session_id)
                 .bind(&account.uid)
-                .bind(expires_at)
+                .bind(&expires_at)
                 .bind(user_id)
                 .bind(iban)
                 .execute(pool)
@@ -533,7 +533,7 @@ pub async fn apply_reauth_session(
         .bind(session_id)
         .bind(&first.uid)
         .bind(iban)
-        .bind(expires_at)
+        .bind(&expires_at)
         .bind(reauth_account_id)
         .bind(user_id)
         .execute(pool)

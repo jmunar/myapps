@@ -9,7 +9,6 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
-use chrono::Utc;
 use rand::Rng;
 use sqlx::SqlitePool;
 use tower_cookies::Cookies;
@@ -18,6 +17,35 @@ use crate::models::user_settings;
 
 const SESSION_COOKIE: &str = "session";
 const SESSION_DURATION_DAYS: i64 = 30;
+// One second is the smallest time travel that still sorts correctly.
+const ONE_HOUR_SECS: u64 = 3_600;
+const ONE_DAY_SECS: u64 = 86_400;
+
+/// "now" as the TEXT timestamp every table stores, in the format chrono wrote
+/// before it was dropped (`NaiveDateTime`'s default), so stored rows and these
+/// strings compare identically as strings.
+pub fn now() -> String {
+    sqlite_timestamp(std::time::SystemTime::now())
+}
+
+/// A `SystemTime` in the stored format, to the second: a sub-second part that
+/// chrono omitted would sort after all existing rows for that second.
+pub fn sqlite_timestamp(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!(
+        "{}",
+        jiff::Timestamp::from_second(secs as i64).unwrap_or_default()
+    )
+    .replace('T', " ")
+    .replace('Z', "")
+}
+
+fn in_seconds(secs: u64) -> std::time::SystemTime {
+    std::time::SystemTime::now() + std::time::Duration::from_secs(secs)
+}
 
 pub async fn create_user(pool: &SqlitePool, username: &str, password: &str) -> Result<i64> {
     let salt = SaltString::generate(&mut rand_core_06::OsRng);
@@ -58,7 +86,7 @@ pub async fn verify_password(pool: &SqlitePool, username: &str, password: &str) 
 
 pub async fn create_session(pool: &SqlitePool, user_id: i64) -> Result<String> {
     let token: String = hex::encode(rand::rng().random::<[u8; 32]>());
-    let expires_at = Utc::now().naive_utc() + chrono::Duration::days(SESSION_DURATION_DAYS);
+    let expires_at = sqlite_timestamp(in_seconds(SESSION_DURATION_DAYS as u64 * ONE_DAY_SECS));
 
     sqlx::query("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)")
         .bind(&token)
@@ -79,7 +107,7 @@ pub async fn delete_session(pool: &SqlitePool, token: &str) -> Result<()> {
 }
 
 pub async fn get_user_id_from_session(pool: &SqlitePool, token: &str) -> Result<Option<i64>> {
-    let now = Utc::now().naive_utc();
+    let now = now();
     let row: Option<(i64,)> =
         sqlx::query_as("SELECT user_id FROM sessions WHERE token = ? AND expires_at > ?")
             .bind(token)
@@ -204,7 +232,7 @@ pub struct UserId(pub i64);
 
 pub async fn create_invite(pool: &SqlitePool) -> Result<String> {
     let token: String = hex::encode(rand::rng().random::<[u8; 32]>());
-    let expires_at = Utc::now().naive_utc() + chrono::Duration::hours(48);
+    let expires_at = sqlite_timestamp(in_seconds(48 * ONE_HOUR_SECS));
 
     sqlx::query("INSERT INTO invites (token, expires_at) VALUES (?, ?)")
         .bind(&token)
@@ -248,14 +276,14 @@ pub async fn validate_invite(
     if invite.used_at.is_some() {
         return Err(InviteError::AlreadyUsed);
     }
-    if invite.expires_at < Utc::now().naive_utc() {
+    if invite.expires_at < now() {
         return Err(InviteError::Expired);
     }
     Ok(())
 }
 
 pub async fn mark_invite_used(pool: &SqlitePool, token: &str) -> Result<()> {
-    let now = Utc::now().naive_utc();
+    let now = now();
     sqlx::query("UPDATE invites SET used_at = ? WHERE token = ?")
         .bind(now)
         .bind(token)
@@ -267,14 +295,17 @@ pub async fn mark_invite_used(pool: &SqlitePool, token: &str) -> Result<()> {
 /// Update the user's last_active_at timestamp, at most once per hour to avoid
 /// excessive writes on every request.
 pub async fn touch_last_active(pool: &SqlitePool, user_id: i64) {
-    let now = Utc::now().naive_utc();
+    let now = now();
     // Only update if the last recorded activity is older than 1 hour (or NULL)
+    let cutoff = sqlite_timestamp(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(ONE_HOUR_SECS),
+    );
     let _ = sqlx::query(
         "UPDATE users SET last_active_at = ? WHERE id = ? AND (last_active_at IS NULL OR last_active_at < ?)",
     )
-    .bind(now)
+    .bind(&now)
     .bind(user_id)
-    .bind(now - chrono::Duration::hours(1))
+    .bind(cutoff)
     .execute(pool)
     .await;
 }
@@ -282,11 +313,35 @@ pub async fn touch_last_active(pool: &SqlitePool, user_id: i64) {
 /// Delete users who have been inactive for more than `days` days.
 /// Returns the number of deleted users.
 pub async fn cleanup_inactive_users(pool: &SqlitePool, days: i64) -> Result<u64> {
-    let cutoff = Utc::now().naive_utc() - chrono::Duration::days(days);
+    let cutoff = sqlite_timestamp(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(days as u64 * ONE_DAY_SECS),
+    );
     let result =
         sqlx::query("DELETE FROM users WHERE last_active_at IS NOT NULL AND last_active_at < ?")
             .bind(cutoff)
             .execute(pool)
             .await?;
     Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.parse().unwrap())
+    }
+
+    #[test]
+    fn timestamps_keep_chronos_stored_format() {
+        // NaiveDateTime's Display, which chrono's SQLite encoding wrote: a
+        // space before the time, UTC, no offset, no sub-second part.
+        assert_eq!(sqlite_timestamp(at("1700000000")), "2023-11-14 22:13:20");
+        assert_eq!(now().len(), "2023-11-14 22:13:20".len());
+    }
+
+    #[test]
+    fn stored_timestamps_still_order_against_new_ones() {
+        assert!("2024-02-01 00:00:00" < now().as_str());
+    }
 }

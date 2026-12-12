@@ -4,7 +4,6 @@ use axum::{
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
 };
-use chrono::NaiveDateTime;
 use serde::Deserialize;
 
 use super::dashboard::leanfin_nav;
@@ -88,8 +87,10 @@ async fn list_accounts(
         Default::default()
     });
 
-    let today = chrono::Utc::now().naive_utc();
-    let warn_threshold = today + chrono::Duration::days(14);
+    let today = myapps_core::auth::now();
+    let warn_threshold = myapps_core::auth::sqlite_timestamp(
+        std::time::SystemTime::now() + std::time::Duration::from_secs(14 * 86_400),
+    );
 
     let has_archived = accounts.iter().any(|a| a.archived);
     let bank_accounts: Vec<&AccountRow> = accounts
@@ -104,8 +105,9 @@ async fn list_accounts(
     // Bank accounts section
     let mut bank_items = String::new();
     for a in &bank_accounts {
-        let session_expires_at = a.session_expires_at;
-        let expires = session_expires_at.format("%Y-%m-%d").to_string();
+        let session_expires_at = &a.session_expires_at;
+        // Stored as `YYYY-MM-DD HH:MM:SS`, so the first 10 bytes are the date.
+        let expires = session_expires_at.get(..10).unwrap_or("").to_string();
         let iban = html_escape(a.iban.as_deref().unwrap_or("\u{2014}"));
         let balance_html = format_balance(
             base,
@@ -143,10 +145,10 @@ async fn list_accounts(
                 delete_confirm_bank = t.acc_delete_confirm_bank,
             ));
         } else {
-            let is_expired = session_expires_at < today;
+            let is_expired = session_expires_at.as_str() < today.as_str();
             let expiry_class = if is_expired {
                 "expiry-expired"
-            } else if session_expires_at < warn_threshold {
+            } else if session_expires_at.as_str() < warn_threshold.as_str() {
                 "expiry-warning"
             } else {
                 "expiry-ok"
@@ -157,7 +159,8 @@ async fn list_accounts(
                 t.acc_active
             };
 
-            let reauth_btn = if is_expired || session_expires_at < warn_threshold {
+            let reauth_btn = if is_expired || session_expires_at.as_str() < warn_threshold.as_str()
+            {
                 format!(
                     r#"<form method="POST" action="{base}/leanfin/accounts/{}/reauth" style="display:inline">
                         <button type="submit" class="leanfin-btn-icon" aria-label="{reauthorize}" title="{reauthorize}">{reauth_icon}</button>
@@ -505,7 +508,7 @@ struct AccountRow {
     id: i64,
     bank_name: String,
     iban: Option<String>,
-    session_expires_at: NaiveDateTime,
+    session_expires_at: String,
     balance_amount: Option<f64>,
     balance_currency: Option<String>,
     account_type: String,
@@ -1622,16 +1625,17 @@ async fn callback(
         }
     };
 
-    // Parse session expiry
-    let expires_at =
-        chrono::NaiveDateTime::parse_from_str(&session.access.valid_until, "%Y-%m-%dT%H:%M:%SZ")
-            .or_else(|_| {
-                chrono::NaiveDateTime::parse_from_str(
-                    &session.access.valid_until,
-                    "%Y-%m-%dT%H:%M:%S%.fZ",
-                )
-            })
-            .unwrap_or_else(|_| (chrono::Utc::now() + chrono::Duration::days(90)).naive_utc());
+    // Same instant as a stored timestamp, so it compares as a string.
+    let expires_at = session
+        .access
+        .valid_until
+        .parse::<jiff::Timestamp>()
+        .map(|t| myapps_core::auth::sqlite_timestamp(t.into()))
+        .unwrap_or_else(|_| {
+            myapps_core::auth::sqlite_timestamp(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 86_400),
+            )
+        });
 
     if let Some(reauth_id) = pending.reauth_account_id {
         let updated = enable_banking::apply_reauth_session(
@@ -1670,7 +1674,7 @@ async fn callback(
             .bind(iban)
             .bind(&session.session_id)
             .bind(&account.uid)
-            .bind(expires_at)
+            .bind(&expires_at)
             .execute(&state.pool)
             .await;
 

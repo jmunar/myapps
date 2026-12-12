@@ -6,7 +6,8 @@
 //! complete one, plus the running period when the selector's `+` is on.
 
 use axum::{Extension, Router, response::Html, routing::get};
-use chrono::NaiveDate;
+use jiff::Zoned;
+use jiff::civil::Date;
 use serde::Deserialize;
 
 use super::dashboard::leanfin_nav;
@@ -213,14 +214,10 @@ where
 /// its end date. Buckets that end before the account has any history at all
 /// are dropped rather than plotted at zero, which would read as an empty
 /// account rather than an unknown one.
-fn downsample_balance(series: &[BalancePoint], ends: &[NaiveDate]) -> Vec<(usize, f64)> {
-    let mut points: Vec<(NaiveDate, f64)> = series
+fn downsample_balance(series: &[BalancePoint], ends: &[Date]) -> Vec<(usize, f64)> {
+    let mut points: Vec<(Date, f64)> = series
         .iter()
-        .filter_map(|p| {
-            NaiveDate::parse_from_str(&p.date, "%Y-%m-%d")
-                .ok()
-                .map(|d| (d, p.balance))
-        })
+        .filter_map(|p| p.date.parse::<Date>().ok().map(|d| (d, p.balance)))
         .collect();
     points.sort_by_key(|(d, _)| *d);
 
@@ -248,7 +245,7 @@ async fn data(
     let t = super::i18n::t(lang);
 
     let window = Window::parse(params.window.as_deref());
-    let today = chrono::Utc::now().date_naive();
+    let today = Zoned::now().date();
     let periods = period::periods(
         window,
         period::parse_include_current(params.current.as_deref()),
@@ -256,7 +253,13 @@ async fn data(
     );
     // The series query counts back from today, so the window start becomes a
     // number of days. Buckets that reach past today simply take today's value.
-    let days = (today - periods.start()).num_days().max(0);
+    let days = i64::from(
+        today
+            .since(periods.start())
+            .map(|s| s.get_days())
+            .unwrap_or(0)
+            .max(0),
+    );
 
     let series = if let Some(account_id) = params.account_id {
         // Verify account belongs to user
@@ -288,7 +291,7 @@ async fn data(
             })
     };
 
-    let ends: Vec<NaiveDate> = periods.periods.iter().map(|p| p.end).collect();
+    let ends: Vec<Date> = periods.periods.iter().map(|p| p.end).collect();
     let plotted = downsample_balance(&series, &ends);
 
     if plotted.is_empty() {

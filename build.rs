@@ -1,6 +1,6 @@
 fn main() {
     println!(
         "cargo::rustc-env=BUILD_TIMESTAMP={}",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M UTC")
     );
 }

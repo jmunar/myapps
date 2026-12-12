@@ -13,7 +13,8 @@
 //! actually observed. The weight counts today as elapsed, because today's
 //! transactions are already in the numerator.
 
-use chrono::{Datelike, Duration, NaiveDate};
+use jiff::civil::Date;
+use jiff::{ToSpan, Zoned};
 
 /// The granularity of one bar in a chart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,60 +93,59 @@ pub fn parse_include_current(raw: Option<&str>) -> bool {
 }
 
 /// Last day of the month `day` falls in.
-fn month_end(day: NaiveDate) -> NaiveDate {
-    let (y, m) = (day.year(), day.month());
-    let first_of_next = if m == 12 {
-        NaiveDate::from_ymd_opt(y + 1, 1, 1)
-    } else {
-        NaiveDate::from_ymd_opt(y, m + 1, 1)
-    };
-    // Every (year, month) pair here comes from a real date, so the 1st of the
-    // following month always exists.
-    first_of_next.unwrap_or(day) - Duration::days(1)
+fn month_end(day: Date) -> Date {
+    day.last_of_month()
 }
 
 /// Last day of the month `n` months before the one ending at `end`.
-fn month_end_back(end: NaiveDate, n: i64) -> NaiveDate {
-    let months = end.year() as i64 * 12 + (end.month() as i64 - 1) - n;
-    let year = months.div_euclid(12) as i32;
-    let month = months.rem_euclid(12) as u32 + 1;
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(end);
-    month_end(first)
+fn month_end_back(end: Date, n: i64) -> Date {
+    // A year is 12 months, so the first of the target month rolls back exactly.
+    match end
+        .with()
+        .day(1)
+        .build()
+        .ok()
+        .and_then(|d| d.checked_sub(n.months()).ok())
+    {
+        Some(first) => first.last_of_month(),
+        None => end,
+    }
 }
 
 impl Bucket {
     /// End of the period `day` falls in. Weeks are Monday–Sunday.
-    fn end_of(self, day: NaiveDate) -> NaiveDate {
+    fn end_of(self, day: Date) -> Date {
         match self {
             Bucket::Day => day,
-            Bucket::Week => day + Duration::days(6 - day.weekday().num_days_from_monday() as i64),
+            // Weeks are Monday-Sunday.
+            Bucket::Week => day + (6 - day.weekday().to_monday_zero_offset() as i64).days(),
             Bucket::Month => month_end(day),
         }
     }
 
     /// End of the period `n` periods before the one ending at `end`.
-    fn end_back(self, end: NaiveDate, n: i64) -> NaiveDate {
+    fn end_back(self, end: Date, n: i64) -> Date {
         match self {
-            Bucket::Day => end - Duration::days(n),
-            Bucket::Week => end - Duration::days(7 * n),
+            Bucket::Day => end - n.days(),
+            Bucket::Week => end - (7 * n).days(),
             Bucket::Month => month_end_back(end, n),
         }
     }
 
     /// First day of the period ending at `end`.
-    fn start_of(self, end: NaiveDate) -> NaiveDate {
+    fn start_of(self, end: Date) -> Date {
         match self {
             Bucket::Day => end,
-            Bucket::Week => end - Duration::days(6),
-            Bucket::Month => end.with_day(1).unwrap_or(end),
+            Bucket::Week => end - 6.days(),
+            Bucket::Month => end.with().day(1).build().unwrap_or(end),
         }
     }
 }
 
 /// One bar's worth of calendar.
 pub struct Period {
-    pub start: NaiveDate,
-    pub end: NaiveDate,
+    pub start: Date,
+    pub end: Date,
     /// 1.0 for a period that has run its course; the fraction elapsed for the
     /// running one, so a per-period average can divide by it.
     pub weight: f64,
@@ -159,11 +159,11 @@ pub struct Periods {
 
 impl Periods {
     /// First day covered — the start of the oldest bucket.
-    pub fn start(&self) -> NaiveDate {
+    pub fn start(&self) -> Date {
         self.periods
             .first()
             .map(|p| p.start)
-            .unwrap_or_else(|| chrono::Utc::now().date_naive())
+            .unwrap_or_else(|| Zoned::now().date())
     }
 
     pub fn ends(&self) -> Vec<String> {
@@ -179,13 +179,13 @@ impl Periods {
     }
 }
 
-pub fn iso(date: NaiveDate) -> String {
-    date.format("%Y-%m-%d").to_string()
+pub fn iso(date: Date) -> String {
+    date.strftime("%Y-%m-%d").to_string()
 }
 
 /// The buckets of `window` as of `today`, with the running period appended
 /// when `include_current`.
-pub fn periods(window: Window, include_current: bool, today: NaiveDate) -> Periods {
+pub fn periods(window: Window, include_current: bool, today: Date) -> Periods {
     let bucket = window.bucket();
     // The period holding today is by definition still running, so the newest
     // *complete* one is the one before it.
@@ -206,8 +206,8 @@ pub fn periods(window: Window, include_current: bool, today: NaiveDate) -> Perio
 
     if include_current {
         let start = bucket.start_of(current_end);
-        let total = (current_end - start).num_days() + 1;
-        let elapsed = (today - start).num_days() + 1;
+        let total = current_end.since(start).map(|s| s.get_days()).unwrap_or(0) as i64 + 1;
+        let elapsed = today.since(start).map(|s| s.get_days()).unwrap_or(0) as i64 + 1;
         periods.push(Period {
             start,
             end: current_end,
@@ -221,7 +221,7 @@ pub fn periods(window: Window, include_current: bool, today: NaiveDate) -> Perio
 /// Which bucket a transaction dated `date` belongs to, as that bucket's end
 /// date. Dates outside the window still map to *some* end date; callers drop
 /// what the window does not list.
-pub fn bucket_end_for(bucket: Bucket, date: NaiveDate) -> NaiveDate {
+pub fn bucket_end_for(bucket: Bucket, date: Date) -> Date {
     bucket.end_of(date)
 }
 
@@ -273,8 +273,8 @@ pub const SELECTOR_JS: &str = include_str!("../static/window-selector.js");
 mod tests {
     use super::*;
 
-    fn d(s: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    fn d(s: &str) -> Date {
+        s.parse().unwrap()
     }
 
     #[test]

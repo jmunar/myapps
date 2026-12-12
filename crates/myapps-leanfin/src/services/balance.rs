@@ -1,5 +1,6 @@
 use anyhow::Result;
-use chrono::{Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{ToSpan, Zoned};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 
@@ -15,14 +16,12 @@ use myapps_core::config::Config;
 pub fn timestamp_for_balance_type(balance_type: &str, reference_date: Option<&str>) -> String {
     match balance_type {
         "CLAV" | "CLBD" | "INDEXA" => {
-            let date = reference_date.unwrap_or_else(|| {
-                // Leak is fine for a short-lived string; avoids lifetime issues.
-                // In practice reference_date is almost always Some.
-                Box::leak(Utc::now().format("%Y-%m-%d").to_string().into_boxed_str())
-            });
+            let date = reference_date
+                .map(str::to_string)
+                .unwrap_or_else(myapps_core::clock::today);
             format!("{date}T23:59:59Z")
         }
-        _ => Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        _ => format!("{}Z", Zoned::now().strftime("%Y-%m-%dT%H:%M:%S")),
     }
 }
 
@@ -76,7 +75,7 @@ pub async fn check_reconciliation(
         return Ok(None);
     }
 
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today = myapps_core::clock::today();
 
     let prev: Option<PrevBalance> = sqlx::query_as(
         r#"SELECT date, balance FROM leanfin_balance_snapshots
@@ -139,19 +138,19 @@ pub fn fill_balance_gaps(series: &[BalancePoint], days: i64) -> Vec<BalancePoint
         return Vec::new();
     }
 
-    let cutoff = (Utc::now() - Duration::days(days)).naive_utc().date();
-    let today = Utc::now().naive_utc().date();
+    let cutoff = (Zoned::now() - days.days()).date();
+    let today = Zoned::now().date();
 
-    let mut point_map: HashMap<NaiveDate, &BalancePoint> = HashMap::new();
+    let mut point_map: HashMap<Date, &BalancePoint> = HashMap::new();
     for p in series {
-        if let Ok(d) = NaiveDate::parse_from_str(&p.date, "%Y-%m-%d") {
+        if let Ok(d) = p.date.parse::<Date>() {
             point_map.insert(d, p);
         }
     }
 
     let first_date = series
         .iter()
-        .filter_map(|p| NaiveDate::parse_from_str(&p.date, "%Y-%m-%d").ok())
+        .filter_map(|p| p.date.parse::<Date>().ok())
         .min()
         .unwrap_or(cutoff);
     let start = first_date.max(cutoff);
@@ -162,7 +161,7 @@ pub fn fill_balance_gaps(series: &[BalancePoint], days: i64) -> Vec<BalancePoint
 
     // Check if there's a balance before `start` to carry forward
     for p in series {
-        if let Ok(d) = NaiveDate::parse_from_str(&p.date, "%Y-%m-%d")
+        if let Ok(d) = p.date.parse::<Date>()
             && d < start
         {
             last_balance = Some(p.balance);
@@ -170,7 +169,7 @@ pub fn fill_balance_gaps(series: &[BalancePoint], days: i64) -> Vec<BalancePoint
     }
 
     while date <= today {
-        let date_str = date.format("%Y-%m-%d").to_string();
+        let date_str = date.strftime("%Y-%m-%d").to_string();
         if let Some(point) = point_map.get(&date) {
             last_balance = Some(point.balance);
             result.push(BalancePoint {
@@ -183,7 +182,7 @@ pub fn fill_balance_gaps(series: &[BalancePoint], days: i64) -> Vec<BalancePoint
                 balance: bal,
             });
         }
-        date += Duration::days(1);
+        date += 1.day();
     }
 
     result
@@ -199,10 +198,8 @@ pub async fn get_balance_series(
     account_id: i64,
     days: i64,
 ) -> Result<Vec<BalancePoint>> {
-    let cutoff = (Utc::now() - Duration::days(days))
-        .format("%Y-%m-%d")
-        .to_string();
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let cutoff = myapps_core::clock::days_ago(days);
+    let today = myapps_core::clock::today();
 
     let account_type: String =
         sqlx::query_scalar("SELECT account_type FROM leanfin_accounts WHERE id = ?")
@@ -270,8 +267,12 @@ pub async fn get_balance_series(
         return Ok(Vec::new());
     }
 
-    let cutoff_date = NaiveDate::parse_from_str(&cutoff, "%Y-%m-%d")?;
-    let today_date = NaiveDate::parse_from_str(&today, "%Y-%m-%d")?;
+    let cutoff_date = cutoff
+        .parse::<Date>()
+        .map_err(std::convert::Into::<anyhow::Error>::into)?;
+    let today_date = today
+        .parse::<Date>()
+        .map_err(std::convert::Into::<anyhow::Error>::into)?;
 
     let mut result: Vec<BalancePoint> = Vec::new();
 
@@ -279,7 +280,10 @@ pub async fn get_balance_series(
     // This covers the initial sync case where all historical transactions
     // are linked to the first (and only) snapshot.
     let first = all_snapshots[0];
-    let first_date = NaiveDate::parse_from_str(&first.date, "%Y-%m-%d")?;
+    let first_date = first
+        .date
+        .parse::<Date>()
+        .map_err(std::convert::Into::<anyhow::Error>::into)?;
     if first_date > cutoff_date {
         let backward_sums: Vec<DailySum> = sqlx::query_as(
             r#"SELECT date, SUM(amount) as total FROM leanfin_transactions
@@ -301,12 +305,12 @@ pub async fn get_balance_series(
             let mut date = first_date;
             // Walk backwards: subtract each day's transactions to get prior balance
             while date > cutoff_date {
-                let date_str = date.format("%Y-%m-%d").to_string();
+                let date_str = date.strftime("%Y-%m-%d").to_string();
                 if let Some(&day_total) = bw_map.get(&date_str) {
                     balance -= day_total;
                 }
-                date -= Duration::days(1);
-                let prev_str = date.format("%Y-%m-%d").to_string();
+                date -= 1.day();
+                let prev_str = date.strftime("%Y-%m-%d").to_string();
                 if date >= cutoff_date {
                     result.push(BalancePoint {
                         date: prev_str,
@@ -320,12 +324,17 @@ pub async fn get_balance_series(
     // For each pair of consecutive snapshots, interpolate using linked transactions
     for i in 0..all_snapshots.len() {
         let s = all_snapshots[i];
-        let s_date = NaiveDate::parse_from_str(&s.date, "%Y-%m-%d")?;
+        let s_date = s
+            .date
+            .parse::<Date>()
+            .map_err(std::convert::Into::<anyhow::Error>::into)?;
 
         // Determine the end date for this segment
         let end_date = if i + 1 < all_snapshots.len() {
             let next = all_snapshots[i + 1];
-            NaiveDate::parse_from_str(&next.date, "%Y-%m-%d")?
+            next.date
+                .parse::<Date>()
+                .map_err(std::convert::Into::<anyhow::Error>::into)?
         } else {
             today_date
         };
@@ -368,11 +377,11 @@ pub async fn get_balance_series(
         let walk_end = if next_snapshot_id.is_some() {
             end_date
         } else {
-            end_date + Duration::days(1)
+            end_date + 1.day()
         };
 
         while date < walk_end {
-            let date_str = date.format("%Y-%m-%d").to_string();
+            let date_str = date.strftime("%Y-%m-%d").to_string();
             if date >= cutoff_date && date <= today_date {
                 result.push(BalancePoint {
                     date: date_str.clone(),
@@ -380,11 +389,11 @@ pub async fn get_balance_series(
                 });
             }
             // Accumulate transactions for the next day
-            let next_date = (date + Duration::days(1)).format("%Y-%m-%d").to_string();
+            let next_date = (date + 1.day()).strftime("%Y-%m-%d").to_string();
             if let Some(&day_total) = sum_map.get(&next_date) {
                 balance += day_total;
             }
-            date += Duration::days(1);
+            date += 1.day();
         }
     }
 
