@@ -281,7 +281,7 @@ start over with `osw up --recreate <branch>`.
 | `osw check [branch]` | Run `make check` inside the sandbox (`--sccache` to compile through the shared cache) |
 | `osw logs [branch]` | Sandbox logs (`--tail`, `--since 10m`) |
 | `osw policy [branch]` | Effective policy (`--generated` for the local file, `--lint`) |
-| `osw ls` | Sandboxes for this repo |
+| `osw ls [--json]` | Sandboxes for this repo (`--json` when piping: the CLI's table prints nothing to a pipe) |
 | `osw doctor` | Preflight checks |
 
 Global flags may appear before or after the subcommand: `--dry-run` prints

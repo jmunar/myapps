@@ -1293,21 +1293,40 @@ def cmd_policy(args) -> int:
 def cmd_ls(args) -> int:
     root = repo_root()
     manifest = load_manifest(root)
-    ctx = build_ctx(root, manifest, current_branch_or_base(root, manifest))
+    # Only `repo` matters here: the branch is irrelevant to which sandboxes
+    # carry this repo's label, so a detached HEAD must not hide them.
+    repo = str(manifest.get("repo") or root.name)
+    if args.json:
+        p = osw(
+            "sandbox", "list", "--selector", f"repo={repo}", "-o", "json",
+            check=False, capture=True,
+        )
+        if p.returncode != 0:
+            return p.returncode
+        print(
+            json.dumps(
+                (json.loads(p.stdout or "{}") or {}).get("sandboxes") or [],
+                indent=2,
+            )
+        )
+        return 0
     return osw(
         "sandbox",
         "list",
         "--selector",
-        f"repo={ctx['repo']}",
+        f"repo={repo}",
         check=False,
     ).returncode
 
 
 def current_branch_or_base(root: Path, manifest: dict) -> str:
-    try:
-        return current_branch(root)
-    except SystemExit:
-        return str(manifest.get("base_branch", "main"))
+    # `osw ls` should list the repo's sandboxes whatever branch is checked out,
+    # so the branch is only needed for the context, never for the listing.
+    p = git(root, "rev-parse", "--abbrev-ref", "HEAD", check=False, capture=True)
+    branch = (p.stdout or "").strip()
+    return branch if p.returncode == 0 and branch and branch != "HEAD" else str(
+        manifest.get("base_branch", "main")
+    )
 
 
 def version_tuple(text: str) -> tuple[int, int, int] | None:
@@ -1523,6 +1542,11 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_policy)
 
     p = sub.add_parser("ls", help="list this repo's sandboxes")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="JSON instead of the table (`sandbox list` silently prints nothing piped)",
+    )
     p.set_defaults(func=cmd_ls)
 
     p = sub.add_parser("doctor", help="check CLI, image, gateway, providers and policy")
