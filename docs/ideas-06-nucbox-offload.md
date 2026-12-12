@@ -118,7 +118,8 @@ before it wakes the nucbox, so while it waits for the boot that job shows
 **"waking nucbox…"** instead of **processing**, then **processing**, then
 **done**. No new database status is needed: the wake state in memory carries
 the id of the job being waited for, and the list handler relabels that one
-`processing` row.
+`processing` row. Only the text changes: the row keeps its `status-processing`
+class, which is what keeps the list polling (`dashboard.rs`).
 
 ### Job detail and notification
 
@@ -263,7 +264,7 @@ on the odroid, which is today's behaviour, not a failure.
 ### Command bar LLM
 
 `run_inference` gets the same pattern: if `LLAMA_REMOTE_URL` is set and up,
-post there first, with a 20 s timeout. On **any** remote failure (connect
+post there first, with a short timeout (20 s until phase 1 measures the 7B). On **any** remote failure (connect
 error, timeout, or a non-2xx status: llama-server opens its port before the
 model is loaded and answers 503 until then), post to `LLAMA_SERVER_URL` as
 today, with its existing 120 s timeout.
@@ -303,6 +304,12 @@ New things for the nucbox play in `../infra/ansible/playbooks/site.yml`:
    ports, and its default-deny would cut off whatever else Javier serves on
    his workstation. With the IP filter, an `--api-key` on llama-server adds
    nothing, so there is none.
+
+   The filter limits who can connect, not what a crafted file can do, and
+   with `--convert` ffmpeg now parses uploaded audio on the workstation. So
+   both units also run with `DynamicUser=yes`, `ProtectHome=yes` and
+   `PrivateTmp=yes` (plus `SupplementaryGroups=render` for the Vulkan
+   device), which keeps Javier's home out of reach.
 4. **`idle_poweroff` role**, a systemd timer every minute that runs one
    script:
    - If the box has an established connection on 8082 or 8083, or a session
@@ -363,6 +370,7 @@ it becomes `DEPLOY_*`) and the table in `docs/deployment.md`.
 | Job starts while the idle timer is powering the nucbox off | Connect error → wake again once → runs on the nucbox after the reboot |
 | Dictation while a long job runs on the nucbox | `REMOTE_WHISPER_SLOT` is taken → clip runs locally, as today |
 | nucbox llama-server still loading its model (503) | Command bar falls back to the odroid |
+| nucbox llama-server slow (cold cache, GPU busy with Javier's work) | Command bar waits for the remote timeout, then the odroid: worse than today by that timeout, which is why phase 1 sets it from a measurement |
 | nucbox up but slow because Javier is gaming/compiling | Job is slower than usual; still far faster than the odroid |
 | Interactive call while nucbox is off | Local, as today, plus at most 300 ms of probe once per 15 s |
 | MyApps restarts while waiting for a wake | The job is `processing`, so `requeue_interrupted` puts it back to `pending` at startup, as for any interrupted job |
@@ -403,7 +411,9 @@ it becomes `DEPLOY_*`) and the table in `docs/deployment.md`.
   should pick a local model: a `nucbox` job would wait 180 s for a port that
   never opens, then run locally. Both units get `OOMScoreAdjust=1000`,
   so if memory runs out the kernel kills them first, not his work. Phase 1
-  records their real resident size.
+  measures the real cost as the change in
+  `/sys/class/drm/card*/device/mem_info_gtt_used`: Vulkan weights and the KV
+  cache live in GTT, which per-process RSS doesn't count.
 - **Power-off first, suspend later.** WoL from S5 is what infra already
   proves. Suspend (S3/s2idle) would make a wake take seconds instead of a
   cold boot. That could change the interactive rule above, but WoL from
@@ -429,7 +439,10 @@ Each phase ships on its own and is useful without the next one.
    confirm three things the design relies on: where `--convert` writes its
    temporary WAV (the unit may need a writable `WorkingDirectory` or
    `PrivateTmp`), whisper-server loads its model
-   before it listens, and it serves one request at a time. Turn the
+   before it listens, and it serves one request at a time. Also time one
+   command-bar prompt on the 7B, with an empty and with a warm prompt cache,
+   and set the remote LLM timeout from that instead of the guessed 20 s.
+   Turn the
    steps into roles once the numbers justify it.
 2. **MyApps: command bar uses the nucbox LLM when it is up.** `services::nucbox::is_up`,
    `LLAMA_REMOTE_URL`, fallback to local on error. Tests with the test
