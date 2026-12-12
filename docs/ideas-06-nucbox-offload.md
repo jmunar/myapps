@@ -89,7 +89,7 @@ Under the selector, one line of muted text shows the current state, read when
 the page renders:
 
 - *nucbox is awake.*
-- *nucbox is asleep — it will be woken up; the first job takes about a minute
+- *nucbox is not answering — it will be woken up; the first job takes about a minute
   longer.*
 
 The four call sites in `jobs.rs` (the upload form, the upload handler, the
@@ -126,7 +126,7 @@ the id of the job being waited for, and the list handler relabels that one
 partway through, the job ran on the odroid with the default local model, and
 the push notification says which of the two happened:
 
-> Transcription complete: interview.m4a (412 s, on odroid — nucbox did not wake)
+> Transcription complete: interview.m4a (412 s, on odroid — nucbox did not answer)
 
 > Transcription complete: interview.m4a (2210 s, on odroid — nucbox failed: connection reset)
 
@@ -240,7 +240,7 @@ model == "nucbox":
             note = "nucbox failed: <error>"
             if error was not a connect error: break
         else:
-            note = "nucbox did not wake"; break
+            note = "nucbox did not answer"; break
     model_used = default local model
     local path as today (ffmpeg + whisper-cli, holds WHISPER_SLOT)
 local model:
@@ -324,7 +324,10 @@ New things for the nucbox play in `../infra/ansible/playbooks/site.yml`:
    delay locks and `handle-*` block locks, and neither stops a
    `systemctl poweroff`. `--check-inhibitors=yes` is kept anyway, so that a
    program that does take a shutdown block lock is respected. The default
-   (`auto`) skips the check without a TTY, which a timer never has.
+   (`auto`) skips the check without a TTY, which a timer never has. Work that
+   runs with nobody logged in (a rootless podman container, a
+   `systemd-run --user` build) is kept alive the same way: wrap it in
+   `systemd-inhibit --what=shutdown`.
 
    A one-minute sample misses short command-bar calls, which is fine: only
    the voice jobs woke the box, and they hold a connection for minutes.
@@ -396,7 +399,9 @@ it becomes `DEPLOY_*`) and the table in `docs/deployment.md`.
   which on the iGPU is system RAM, on a box with 30 GiB and no swap. When
   Javier needs that memory for his own models, he runs `systemctl stop
   whisper-server llama-server`. MyApps then falls back to the odroid, which
-  is why the fallback has to be solid. Both units get `OOMScoreAdjust=1000`,
+  is why the fallback has to be solid. While they are stopped, uploads
+  should pick a local model: a `nucbox` job would wait 180 s for a port that
+  never opens, then run locally. Both units get `OOMScoreAdjust=1000`,
   so if memory runs out the kernel kills them first, not his work. Phase 1
   records their real resident size.
 - **Power-off first, suspend later.** WoL from S5 is what infra already
@@ -427,20 +432,22 @@ Each phase ships on its own and is useful without the next one.
    before it listens, and it serves one request at a time. Turn the
    steps into roles once the numbers justify it.
 2. **MyApps: command bar uses the nucbox LLM when it is up.** `services::nucbox::is_up`,
-   `LLAMA_REMOTE_URL`, fallback to local on error. A test with the
-   test harness: an unreachable remote (`127.0.0.1:9`) still answers from the
-   local stub. This is the smallest change and gives an immediate win while
+   `LLAMA_REMOTE_URL`, fallback to local on error. Tests with the test
+   harness use a stub remote that accepts the connection and then answers
+   503 or stalls past the 20 s timeout (an unreachable address would never
+   reach the request), and check that the local stub answers. This is the smallest change and gives an immediate win while
    Javier is at the nucbox.
 3. **MyApps: remote whisper for interactive clips** (`transcribe_remote`,
    `WHISPER_REMOTE_URL`, the `transcribe_clip` branch, reqwest features). A
    test with a stub server checks that the remote path doesn't take
-   `WHISPER_SLOT`, and that a clip goes local while `REMOTE_WHISPER_SLOT` is
-   held.
+   `WHISPER_SLOT`, that a clip goes local while `REMOTE_WHISPER_SLOT` is
+   held, and that a remote that answers 503 falls back to local.
 4. **MyApps: voice jobs wake the nucbox** (`REMOTE_WAKE_COMMAND`,
    `wake_and_wait`, the `nucbox` model option, the state line, the
    "waking nucbox…" label and the fallback note). A test uses a fake wake
-   command that opens a listener after a delay, and checks both the up and
-   the timeout paths. Infra: `idle_poweroff` role.
+   command that opens a listener after a delay, and checks the up path, the
+   timeout path, and an up-then-503 remote, after which the row's
+   `model_used` must name the local model. Infra: `idle_poweroff` role.
 5. **Later, if wanted:** WoL from suspend instead of power-off; then
    reconsider waking on interactive use, or a "wake nucbox" command-bar
    action in `ops.rs`.
