@@ -248,7 +248,7 @@ async fn data(
     let t = super::i18n::t(lang);
 
     let window = Window::parse(params.window.as_deref());
-    let today = chrono::Utc::now().date_naive();
+    let today = chrono::Local::now().date_naive();
     let periods = period::periods(
         window,
         period::parse_include_current(params.current.as_deref()),

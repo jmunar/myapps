@@ -254,10 +254,32 @@ pub async fn validate_invite(
     Ok(())
 }
 
-pub async fn mark_invite_used(pool: &SqlitePool, token: &str) -> Result<()> {
+/// Mark the invite used, atomically: of two submits racing on one token only
+/// one gets `Ok`, so an invite creates at most one account.
+pub async fn claim_invite(pool: &SqlitePool, token: &str) -> std::result::Result<(), InviteError> {
     let now = Utc::now().naive_utc();
-    sqlx::query("UPDATE invites SET used_at = ? WHERE token = ?")
-        .bind(now)
+    let claimed = sqlx::query(
+        "UPDATE invites SET used_at = ? WHERE token = ? AND used_at IS NULL AND expires_at > ?",
+    )
+    .bind(now)
+    .bind(token)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(|_| InviteError::NotFound)?
+    .rows_affected();
+    if claimed == 1 {
+        return Ok(());
+    }
+    // Not claimable: say why, for the error page.
+    validate_invite(pool, token).await?;
+    Err(InviteError::AlreadyUsed)
+}
+
+/// Hand a claimed invite back when registration failed after claiming it
+/// (e.g. the username was taken), so the person can try another name.
+pub async fn release_invite(pool: &SqlitePool, token: &str) -> Result<()> {
+    sqlx::query("UPDATE invites SET used_at = NULL WHERE token = ?")
         .bind(token)
         .execute(pool)
         .await?;

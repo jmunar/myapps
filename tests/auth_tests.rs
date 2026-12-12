@@ -498,6 +498,45 @@ async fn invite_token_cannot_be_reused() {
     assert!(!body.contains(r#"name="confirm_password""#));
 }
 
+#[tokio::test]
+async fn invite_claim_succeeds_only_once_when_raced() {
+    let app = harness::spawn_app().await;
+    let token = myapps_core::auth::create_invite(&app.pool).await.unwrap();
+
+    let (a, b) = tokio::join!(
+        myapps_core::auth::claim_invite(&app.pool, &token),
+        myapps_core::auth::claim_invite(&app.pool, &token),
+    );
+    assert_eq!(
+        [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+        1,
+        "exactly one claim must win"
+    );
+}
+
+#[tokio::test]
+async fn invite_stays_usable_when_username_is_taken() {
+    let app = harness::spawn_app().await;
+    myapps_core::auth::create_user(&app.pool, "taken", "pw")
+        .await
+        .unwrap();
+    let token = myapps_core::auth::create_invite(&app.pool).await.unwrap();
+
+    let response = app
+        .server
+        .post(&format!("/invite/{token}"))
+        .form(&serde_json::json!({
+            "username": "taken",
+            "password": "pw",
+            "confirm_password": "pw",
+        }))
+        .await;
+    assert!(response.text().contains(r#"name="confirm_password""#));
+
+    let page = app.server.get(&format!("/invite/{token}")).await;
+    assert!(page.text().contains(r#"name="confirm_password""#));
+}
+
 // --- Stylesheet link tests (BUG-54) ---
 
 #[tokio::test]
@@ -1014,4 +1053,31 @@ async fn core_css_styles_what_the_order_script_writes() {
         handle.contains("touch-action: none"),
         "a vertical drag on the handle would scroll the page instead"
     );
+}
+
+/// A shared tablet: A subscribes it, then B logs in there and subscribes it
+/// again. The browser must now belong to B, or A's alerts keep landing in B's
+/// session and B's never arrive.
+#[tokio::test]
+async fn resubscribing_a_browser_moves_it_to_the_new_user() {
+    let app = harness::spawn_app().await;
+    let sub = serde_json::json!({
+        "endpoint": "https://push.example/tablet",
+        "p256dh": "k",
+        "auth": "x",
+    });
+
+    app.login_as("alice", "pw").await;
+    app.server.post("/push/subscribe").json(&sub).await;
+    app.login_as("bob", "pw").await;
+    app.server.post("/push/subscribe").json(&sub).await;
+
+    let owner: String = sqlx::query_scalar(
+        "SELECT u.username FROM push_subscriptions s JOIN users u ON u.id = s.user_id
+         WHERE s.endpoint = 'https://push.example/tablet'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, "bob");
 }

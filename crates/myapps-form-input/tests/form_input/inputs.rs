@@ -2082,3 +2082,144 @@ async fn move_row_onto_itself_is_a_no_op() {
     assert_eq!(move_row(&app, id, 2, 2).await.status_code(), 204);
     assert_eq!(csv_of(&app, id).await, before);
 }
+
+// ── Audit fixes ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn create_input_rejects_another_users_form_type_or_row_set() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_form_input::FormInputApp)]).await;
+    let owner_uid = myapps_core::auth::create_user(&app.pool, "owner", "owner")
+        .await
+        .unwrap();
+    myapps_form_input::services::seed::run(&app.pool, owner_uid, &myapps_form_input::FormInputApp)
+        .await
+        .unwrap();
+    app.seed_and_login(&myapps_form_input::FormInputApp).await;
+
+    let id_of = |sql: &'static str, owner: &'static str| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(owner)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    const FT: &str = "SELECT f.id FROM form_input_form_types f JOIN users u ON u.id = f.user_id
+                      WHERE u.username = ? AND f.name = 'Weekly quiz'";
+    const RS: &str = "SELECT r.id FROM form_input_row_sets r JOIN users u ON u.id = r.user_id
+                      WHERE u.username = ? AND r.label = '1-A'";
+    let (their_ft, their_rs) = (id_of(FT, "owner").await, id_of(RS, "owner").await);
+    let my_ft = id_of(FT, "seeduser").await;
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM form_input_inputs")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    for (ft, rs) in [(their_ft, their_rs), (my_ft, their_rs)] {
+        let response = app
+            .server
+            .post("/forms/inputs/create")
+            .form(&serde_json::json!({
+                "row_set_id": rs,
+                "form_type_id": ft,
+                "name": "planted",
+                "csv_data": "Row,Score,Comment\nA,1,x",
+            }))
+            .expect_failure()
+            .await;
+        assert_eq!(response.status_code(), 404, "ft {ft} / rs {rs}");
+    }
+
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM form_input_inputs")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn unknown_column_types_are_stored_as_text_and_escaped() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_form_input::FormInputApp)]).await;
+    app.seed_and_login(&myapps_form_input::FormInputApp).await;
+    const EVIL: &str = r#"x" onmouseover="alert(1)"#;
+
+    app.server
+        .post("/forms/form-types/create")
+        .form(&serde_json::json!({
+            "name": "Typed",
+            "columns": serde_json::json!([{"name": "A", "type": EVIL}]).to_string(),
+        }))
+        .expect_failure()
+        .await;
+    let stored: String =
+        sqlx::query_scalar("SELECT columns_json FROM form_input_form_types WHERE name = 'Typed'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, r#"[{"name":"A","type":"text"}]"#);
+
+    // A type already stored before the check is escaped where it is printed.
+    let columns = serde_json::json!([{"name": "A", "type": EVIL}]).to_string();
+    let id = make_dynamic_input(&app, "seeduser", "Legacy", &columns, "Old", "A\nv").await;
+    let body = app.server.get(&format!("/forms/inputs/{id}")).await.text();
+    assert!(
+        !body.contains(EVIL),
+        "a column type reached an attribute raw"
+    );
+    assert!(body.contains(r#"data-type="x&quot; onmouseover=&quot;alert(1)""#));
+}
+
+#[tokio::test]
+async fn link_cells_only_link_http_and_https() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_form_input::FormInputApp)]).await;
+    app.seed_and_login(&myapps_form_input::FormInputApp).await;
+    let csv = "Source\n JaVaScript:alert(1)|click me\nHTTPS://example.com/ok|fine";
+    let id = make_dynamic_input(
+        &app,
+        "seeduser",
+        "Links",
+        r#"[{"name":"Source","type":"link"}]"#,
+        "Links",
+        csv,
+    )
+    .await;
+
+    let body = app.server.get(&format!("/forms/inputs/{id}")).await.text();
+    assert!(
+        !body.to_ascii_lowercase().contains(r#"href=" javascript:"#)
+            && !body.to_ascii_lowercase().contains(r#"href="javascript:"#),
+        "a javascript: URL must never become a link"
+    );
+    assert!(body.contains(r#"href="HTTPS://example.com/ok""#));
+}
+
+// Two edits that both read the CSV before either writes must not both land:
+// the second was computed against rows that no longer exist (a delete
+// renumbers them), so it is refused and the handler answers 409.
+#[tokio::test]
+async fn replace_csv_refuses_a_write_computed_from_a_stale_csv() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_form_input::FormInputApp)]).await;
+    app.seed_and_login(&myapps_form_input::FormInputApp).await;
+    let id = input_id(&app, "March expenses").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'seeduser'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let read = csv_of(&app, id).await;
+
+    // First writer wins.
+    assert!(
+        myapps_form_input::ops::replace_csv(&app.pool, uid, id, &read, "Item\nfirst")
+            .await
+            .unwrap()
+    );
+    // Second writer read the same CSV, which is gone now.
+    assert!(
+        !myapps_form_input::ops::replace_csv(&app.pool, uid, id, &read, "Item\nsecond")
+            .await
+            .unwrap()
+    );
+    assert_eq!(csv_of(&app, id).await, "Item\nfirst");
+}

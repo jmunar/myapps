@@ -84,7 +84,8 @@ async fn subscribe(
     let result = sqlx::query(
         r#"INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
            VALUES (?, ?, ?, ?)
-           ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth"#,
+           ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id,
+               p256dh = excluded.p256dh, auth = excluded.auth"#,
     )
     .bind(user_id.0)
     .bind(&sub.endpoint)

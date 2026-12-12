@@ -16,6 +16,17 @@ async fn upload(app: &TestApp, name: &str) -> axum_test::TestResponse {
         .await
 }
 
+/// Set a file's mtime `secs` into the past, as if written that long ago.
+fn backdate(path: &std::path::Path, secs: u64) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(then))
+        .unwrap();
+}
+
 async fn user_id(app: &TestApp, username: &str) -> i64 {
     sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
         .bind(username)
@@ -177,10 +188,33 @@ async fn sweep_reclaims_bytes_left_by_a_deleted_row() {
         .unwrap();
     let path = storage::file_path(&dir, uid, &stored);
     assert!(path.exists(), "precondition: bytes outlive the row");
+    backdate(&path, 60 * 60);
 
     services::retention::sweep(&app.pool, &dir).await.unwrap();
 
     assert!(!path.exists(), "orphaned bytes should be reclaimed");
+}
+
+#[tokio::test]
+async fn sweep_leaves_a_just_renamed_upload_alone_until_its_row_lands() {
+    let app = app().await;
+    app.login_as("test", "pass").await;
+    let uid = user_id(&app, "test").await;
+    let dir = app.file_clipboard_dir.to_string_lossy().into_owned();
+
+    // An upload between `rename(.part → final)` and its INSERT: bytes on
+    // disk, no row yet.
+    let user_dir = storage::user_dir(&dir, uid);
+    tokio::fs::create_dir_all(&user_dir).await.unwrap();
+    let fresh = user_dir.join("12345678-2222-3333-4444-555555555555");
+    tokio::fs::write(&fresh, b"just finished").await.unwrap();
+
+    services::retention::sweep(&app.pool, &dir).await.unwrap();
+
+    assert!(
+        fresh.exists(),
+        "a fresh final file may be about to get its row"
+    );
 }
 
 #[tokio::test]
@@ -274,34 +308,4 @@ async fn sweep_collects_an_abandoned_partial_upload() {
     services::retention::sweep(&app.pool, &dir).await.unwrap();
 
     assert!(!part.exists(), "an abandoned .part should be reclaimed");
-}
-
-#[tokio::test]
-async fn sweep_removes_an_emptied_user_directory() {
-    let app = app().await;
-    app.login_as("test", "pass").await;
-    upload(&app, "only.txt").await;
-
-    let uid = user_id(&app, "test").await;
-    let dir = app.file_clipboard_dir.to_string_lossy().into_owned();
-    let user_dir = storage::user_dir(&dir, uid);
-    assert!(
-        user_dir.exists(),
-        "precondition: the upload made a directory"
-    );
-
-    let id: i64 = sqlx::query_scalar("SELECT id FROM file_clipboard_files")
-        .fetch_one(&app.pool)
-        .await
-        .unwrap();
-    app.server
-        .post(&format!("/file_clipboard/files/{id}/delete"))
-        .await;
-
-    services::retention::sweep(&app.pool, &dir).await.unwrap();
-
-    assert!(
-        !user_dir.exists(),
-        "an empty per-user directory should not be left behind"
-    );
 }

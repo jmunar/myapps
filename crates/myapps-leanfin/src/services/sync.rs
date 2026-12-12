@@ -17,8 +17,29 @@ pub struct SyncResult {
     pub reconciliation_warnings: Vec<String>,
 }
 
+/// How long raw provider responses are kept. They back the "More details"
+/// view and debugging; older ones only grow the database.
+const PAYLOAD_RETENTION_DAYS: i64 = 120;
+
+/// Delete stored API payloads older than the retention window.
+pub async fn prune_api_payloads(pool: &SqlitePool) -> Result<u64> {
+    let deleted =
+        sqlx::query("DELETE FROM leanfin_api_payloads WHERE created_at < datetime('now', ?)")
+            .bind(format!("-{PAYLOAD_RETENTION_DAYS} days"))
+            .execute(pool)
+            .await?
+            .rows_affected();
+    Ok(deleted)
+}
+
 pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
     tracing::info!("Starting transaction sync");
+
+    match prune_api_payloads(pool).await {
+        Ok(n) if n > 0 => tracing::info!("Pruned {n} old API payloads"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Pruning API payloads failed: {e:#}"),
+    }
 
     let accounts: Vec<Account> = sqlx::query_as(
         "SELECT id, user_id, bank_name, bank_country, iban, session_id, account_uid, session_expires_at, balance_amount, balance_currency, account_type, account_name, asset_category, color, archived, created_at FROM leanfin_accounts WHERE account_type = 'bank' AND archived = 0",
@@ -61,8 +82,8 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
                     account.id
                 );
                 myapps_core::services::notify::send(
-                    pool,
                     config,
+                    account.user_id,
                     "LeanFin",
                     &format!(
                         "Bank session expired for '{}'. Please re-authorize.",
@@ -75,8 +96,8 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
 
             if days_until_expiry <= 7 {
                 myapps_core::services::notify::send(
-                    pool,
                     config,
+                    account.user_id,
                     "LeanFin",
                     &format!(
                         "Bank session for '{}' expires in {} days. Re-authorize soon.",
@@ -98,8 +119,8 @@ pub async fn run(pool: &SqlitePool, config: &Config) -> Result<()> {
                 Err(e) => {
                     tracing::error!("Account '{}': sync failed: {e:#}", account.bank_name);
                     myapps_core::services::notify::send(
-                        pool,
                         config,
+                        account.user_id,
                         "LeanFin",
                         &format!("Sync failed for '{}': {e:#}", account.bank_name),
                     )
@@ -217,7 +238,7 @@ async fn sync_account(
     .await?;
 
     let lookback_days = lookback_override.unwrap_or(if has_transactions { 5 } else { 90 });
-    let date_from = (Utc::now() - Duration::days(lookback_days))
+    let date_from = (chrono::Local::now().date_naive() - Duration::days(lookback_days))
         .format("%Y-%m-%d")
         .to_string();
 
@@ -227,9 +248,16 @@ async fn sync_account(
 
     let mut inserted = 0u64;
 
-    for tx in &transactions {
-        let external_id = tx.external_id();
-        let date = tx.date();
+    let external_ids = enable_banking::external_ids(&transactions);
+    for (tx, external_id) in transactions.iter().zip(&external_ids) {
+        let Some(date) = tx.date() else {
+            tracing::warn!(
+                "Skipping a transaction without a date for '{}' ({})",
+                account.bank_name,
+                external_id
+            );
+            continue;
+        };
         let raw_amount: f64 = tx.transaction_amount.amount.parse().unwrap_or(0.0);
         let amount = match tx.credit_debit_indicator.as_deref() {
             Some("DBIT") => -raw_amount.abs(),
@@ -251,8 +279,8 @@ async fn sync_account(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(account.id)
-        .bind(&external_id)
-        .bind(&date)
+        .bind(external_id)
+        .bind(date)
         .bind(amount)
         .bind(currency)
         .bind(&description)
@@ -401,8 +429,8 @@ async fn sync_indexa_for_user(
                 tracing::error!("Indexa account '{}': sync failed: {e:#}", account.bank_name);
                 if notify {
                     myapps_core::services::notify::send(
-                        pool,
                         config,
+                        account.user_id,
                         "LeanFin",
                         &format!("Indexa sync failed for '{}': {e:#}", account.bank_name),
                     )

@@ -14,6 +14,7 @@ struct PendingJob {
     audio_path: String,
     model_used: String,
     original_filename: String,
+    user_id: i64,
 }
 
 /// Spawn the background voice transcription worker.
@@ -21,6 +22,9 @@ struct PendingJob {
 pub fn spawn(pool: SqlitePool, config: Arc<Config>) {
     tokio::spawn(async move {
         tracing::info!("Voice transcription worker started");
+        if let Err(e) = requeue_interrupted(&pool).await {
+            tracing::error!("Voice worker could not requeue interrupted jobs: {e}");
+        }
         loop {
             if let Err(e) = process_next(&pool, &config).await {
                 tracing::error!("Voice worker error: {e}");
@@ -28,6 +32,17 @@ pub fn spawn(pool: SqlitePool, config: Arc<Config>) {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     });
+}
+
+/// Put back in the queue any job a previous process claimed but never
+/// finished (it was restarted mid-transcription). Only one worker runs, so
+/// at startup nothing can legitimately be 'processing'.
+pub async fn requeue_interrupted(pool: &SqlitePool) -> sqlx::Result<u64> {
+    let r =
+        sqlx::query("UPDATE voice_to_text_jobs SET status = 'pending' WHERE status = 'processing'")
+            .execute(pool)
+            .await?;
+    Ok(r.rows_affected())
 }
 
 async fn process_next(pool: &SqlitePool, config: &Config) -> anyhow::Result<()> {
@@ -38,7 +53,7 @@ async fn process_next(pool: &SqlitePool, config: &Config) -> anyhow::Result<()> 
          WHERE id = (
              SELECT id FROM voice_to_text_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1
          )
-         RETURNING id, audio_path, model_used, original_filename",
+         RETURNING id, audio_path, model_used, original_filename, user_id",
     )
     .fetch_optional(pool)
     .await?;
@@ -78,8 +93,8 @@ async fn process_next(pool: &SqlitePool, config: &Config) -> anyhow::Result<()> 
                 "Transcription complete"
             );
             notify::send(
-                pool,
                 config,
+                job.user_id,
                 "VoiceToText",
                 &format!(
                     "Transcription complete: {} ({:.0}s)",
@@ -104,8 +119,8 @@ async fn process_next(pool: &SqlitePool, config: &Config) -> anyhow::Result<()> 
 
             tracing::warn!(job_id = job.id, error = %e, "Transcription failed");
             notify::send(
-                pool,
                 config,
+                job.user_id,
                 "VoiceToText",
                 &format!("Transcription failed: {} — {}", job.original_filename, msg),
             )

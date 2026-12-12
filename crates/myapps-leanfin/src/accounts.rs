@@ -655,6 +655,12 @@ async fn update_color(
     Path(account_id): Path<i64>,
     Form(form): Form<ColorForm>,
 ) -> Html<String> {
+    // The colour is interpolated into style attributes unescaped, so only a
+    // plain #rrggbb is stored.
+    let c = form.color.as_bytes();
+    if c.len() != 7 || c[0] != b'#' || !c[1..].iter().all(u8::is_ascii_hexdigit) {
+        return Html(String::new());
+    }
     let _ = sqlx::query("UPDATE leanfin_accounts SET color = ? WHERE id = ? AND user_id = ?")
         .bind(&form.color)
         .bind(account_id)
@@ -1017,32 +1023,16 @@ async fn manual_value_submit(
         return Redirect::to(&format!("{base}/leanfin/accounts")).into_response();
     }
 
-    // Update account balance
-    let _ = sqlx::query("UPDATE leanfin_accounts SET balance_amount = ? WHERE id = ?")
-        .bind(form.value)
-        .bind(account_id)
-        .execute(&state.pool)
-        .await;
+    // Normalise through NaiveDate: the string becomes a snapshot date that is
+    // compared lexically, so anything but YYYY-MM-DD would sort wrongly.
+    let Ok(date) = chrono::NaiveDate::parse_from_str(&form.date, "%Y-%m-%d") else {
+        return (axum::http::StatusCode::BAD_REQUEST, "Invalid date").into_response();
+    };
+    let date = date.format("%Y-%m-%d").to_string();
 
-    // Upsert balance snapshot (delete same-day MANUAL, then insert)
-    let timestamp = format!("{}T23:59:59Z", form.date);
-    let _ = sqlx::query(
-        "DELETE FROM leanfin_balance_snapshots WHERE account_id = ? AND balance_type = 'MANUAL' AND date = ?",
-    )
-    .bind(account_id)
-    .bind(&form.date)
-    .execute(&state.pool)
-    .await;
-    let _ = sqlx::query(
-        r#"INSERT INTO leanfin_balance_snapshots (account_id, timestamp, date, balance, balance_type)
-           VALUES (?, ?, ?, ?, 'MANUAL')"#,
-    )
-    .bind(account_id)
-    .bind(&timestamp)
-    .bind(&form.date)
-    .bind(form.value)
-    .execute(&state.pool)
-    .await;
+    if let Err(e) = record_manual_value(&state.pool, account_id, &date, form.value).await {
+        tracing::error!("Recording manual value failed: {e:#}");
+    }
 
     tracing::info!(
         "Updated manual account {account_id} value to {}",
@@ -1050,6 +1040,50 @@ async fn manual_value_submit(
     );
 
     Redirect::to(&format!("{base}/leanfin/accounts")).into_response()
+}
+
+/// Upsert the day's MANUAL snapshot, and move the account's current balance
+/// only when no later snapshot exists — a back-dated entry is history, not
+/// the account's value today.
+async fn record_manual_value(
+    pool: &sqlx::SqlitePool,
+    account_id: i64,
+    date: &str,
+    value: f64,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM leanfin_balance_snapshots WHERE account_id = ? AND balance_type = 'MANUAL' AND date = ?",
+    )
+    .bind(account_id)
+    .bind(date)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO leanfin_balance_snapshots (account_id, timestamp, date, balance, balance_type)
+           VALUES (?, ?, ?, ?, 'MANUAL')"#,
+    )
+    .bind(account_id)
+    .bind(format!("{date}T23:59:59Z"))
+    .bind(date)
+    .bind(value)
+    .execute(&mut *tx)
+    .await?;
+    let has_newer: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM leanfin_balance_snapshots WHERE account_id = ? AND date > ?)",
+    )
+    .bind(account_id)
+    .bind(date)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_newer {
+        sqlx::query("UPDATE leanfin_accounts SET balance_amount = ? WHERE id = ?")
+            .bind(value)
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
 }
 
 // ── Manual account: import CSV ───────────────────────────────────
@@ -1398,7 +1432,11 @@ async fn link_submit(
         Ok(auth_resp) => Redirect::to(&auth_resp.url).into_response(),
         Err(e) => {
             tracing::error!("Enable Banking auth failed: {e:#}");
-            Html(format!("Failed to connect to bank: {e}")).into_response()
+            Html(format!(
+                "Failed to connect to bank: {}",
+                html_escape(&e.to_string())
+            ))
+            .into_response()
         }
     }
 }
@@ -1464,7 +1502,11 @@ async fn reauth(
         Ok(auth_resp) => Redirect::to(&auth_resp.url).into_response(),
         Err(e) => {
             tracing::error!("Enable Banking reauth failed: {e:#}");
-            Html(format!("Failed to re-authorize: {e}")).into_response()
+            Html(format!(
+                "Failed to re-authorize: {}",
+                html_escape(&e.to_string())
+            ))
+            .into_response()
         }
     }
 }
@@ -1618,7 +1660,11 @@ async fn callback(
         Ok(s) => s,
         Err(e) => {
             tracing::error!("Failed to create Enable Banking session: {e:#}");
-            return Html(format!("Failed to complete bank authorization: {e}")).into_response();
+            return Html(format!(
+                "Failed to complete bank authorization: {}",
+                html_escape(&e.to_string())
+            ))
+            .into_response();
         }
     };
 
@@ -1651,34 +1697,16 @@ async fn callback(
             pending.user_id
         );
     } else {
-        // New link: insert accounts
-        let mut linked = 0;
-        for account in &session.accounts {
-            let iban = account
-                .account_id
-                .as_ref()
-                .and_then(|id| id.iban.as_deref());
-
-            let result = sqlx::query(
-                r#"INSERT OR IGNORE INTO leanfin_accounts
-                   (user_id, bank_name, bank_country, iban, session_id, account_uid, session_expires_at, account_type)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'bank')"#,
-            )
-            .bind(pending.user_id)
-            .bind(&pending.bank_name)
-            .bind(&pending.country)
-            .bind(iban)
-            .bind(&session.session_id)
-            .bind(&account.uid)
-            .bind(expires_at)
-            .execute(&state.pool)
-            .await;
-
-            match result {
-                Ok(r) => linked += r.rows_affected(),
-                Err(e) => tracing::error!("Failed to store account {}: {e}", account.uid),
-            }
-        }
+        let linked = enable_banking::apply_new_link(
+            &state.pool,
+            pending.user_id,
+            &pending.bank_name,
+            &pending.country,
+            &session.session_id,
+            expires_at,
+            &session.accounts,
+        )
+        .await;
 
         tracing::info!(
             "Linked {linked} account(s) from {} for user {}",

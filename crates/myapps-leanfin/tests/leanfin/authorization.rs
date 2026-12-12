@@ -420,3 +420,36 @@ async fn balance_deep_link_to_another_users_account_falls_back_to_all_accounts()
         "the initial data request must carry no account filter"
     );
 }
+
+#[tokio::test]
+async fn adding_an_allocation_to_another_users_transaction_inserts_nothing() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(LeanFinApp)]).await;
+    let victim = seed_then_become_mallory(&app).await;
+
+    // Mallory's own label, so only the transaction check can stop her.
+    app.server
+        .post("/leanfin/labels/create")
+        .form(&serde_json::json!({"name": "MalloryLabel"}))
+        .expect_failure()
+        .await;
+    let mine: i64 = sqlx::query_scalar("SELECT id FROM leanfin_labels WHERE name = 'MalloryLabel'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    app.server
+        .post(&format!(
+            "/leanfin/transactions/{}/allocations/add",
+            victim.txn
+        ))
+        .form(&serde_json::json!({"label_id": mine, "amount": -5.0}))
+        .await;
+
+    let allocations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM leanfin_allocations WHERE transaction_id = ?")
+            .bind(victim.txn)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(allocations, 0, "allocated onto another user's transaction");
+}

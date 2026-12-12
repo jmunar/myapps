@@ -13,9 +13,15 @@ pub async fn create_input(
     form_type_id: i64,
     name: &str,
     csv_data: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO form_input_inputs (user_id, row_set_id, form_type_id, name, csv_data) VALUES (?, ?, ?, ?, ?)",
+) -> Result<bool, sqlx::Error> {
+    // Inserts nothing (and returns false) unless the form type, and the row
+    // set when one is given, belong to the user.
+    let res = sqlx::query(
+        r#"INSERT INTO form_input_inputs (user_id, row_set_id, form_type_id, name, csv_data)
+           SELECT ?1, ?2, ?3, ?4, ?5
+           WHERE EXISTS(SELECT 1 FROM form_input_form_types WHERE id = ?3 AND user_id = ?1)
+             AND (?2 IS NULL
+                  OR EXISTS(SELECT 1 FROM form_input_row_sets WHERE id = ?2 AND user_id = ?1))"#,
     )
     .bind(user_id)
     .bind(row_set_id)
@@ -24,7 +30,31 @@ pub async fn create_input(
     .bind(csv_data)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(res.rows_affected() > 0)
+}
+
+/// Replace an input's CSV, but only if it still holds `previous`, the CSV
+/// the new one was computed from. Every grid edit is a read-modify-write
+/// addressed by row index, so an edit landing in between would otherwise be
+/// overwritten or shift the rows under it. Returns false when nothing was
+/// written: the input is gone, not the user's, or changed meanwhile.
+pub async fn replace_csv(
+    pool: &SqlitePool,
+    user_id: i64,
+    id: i64,
+    previous: &str,
+    csv_data: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE form_input_inputs SET csv_data = ? WHERE id = ? AND user_id = ? AND csv_data = ?",
+    )
+    .bind(csv_data)
+    .bind(id)
+    .bind(user_id)
+    .bind(previous)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// Delete a row set. Associated inputs are removed by ON DELETE CASCADE.

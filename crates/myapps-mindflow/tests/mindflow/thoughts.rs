@@ -239,3 +239,207 @@ async fn thought_detail_shows_the_category_badge_from_the_join() {
         "a categorized thought must not fall back to the Inbox badge"
     );
 }
+
+/// Another user with one thought and one category, returned as
+/// `(thought_id, category_id)`. The logged-in session never owns either.
+async fn foreign_thought_and_category(app: &myapps_test_harness::TestApp) -> (i64, i64) {
+    let other = myapps_core::auth::create_user(&app.pool, "other", "other")
+        .await
+        .unwrap();
+    let cat: i64 = sqlx::query_scalar(
+        "INSERT INTO mindflow_categories (user_id, name, color) VALUES (?, 'Theirs', '#123456') RETURNING id",
+    )
+    .bind(other)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let thought: i64 = sqlx::query_scalar(
+        "INSERT INTO mindflow_thoughts (user_id, category_id, content) VALUES (?, ?, 'their secret') RETURNING id",
+    )
+    .bind(other)
+    .bind(cat)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    (thought, cat)
+}
+
+#[tokio::test]
+async fn create_action_rejects_foreign_thoughts_and_unknown_priorities() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_mindflow::MindFlowApp)]).await;
+    app.login_as("me", "me").await;
+    let (theirs, _) = foreign_thought_and_category(&app).await;
+
+    let response = app
+        .server
+        .post(&format!("/mindflow/thoughts/{theirs}/action"))
+        .form(&serde_json::json!({"title": "planted", "priority": "high"}))
+        .expect_failure()
+        .await;
+    assert_eq!(response.status_code(), 404);
+
+    let mine: i64 = sqlx::query_scalar(
+        "INSERT INTO mindflow_thoughts (user_id, content) SELECT id, 'mine' FROM users WHERE username = 'me' RETURNING id",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let response = app
+        .server
+        .post(&format!("/mindflow/thoughts/{mine}/action"))
+        .form(&serde_json::json!({"title": "odd", "priority": "urgent"}))
+        .expect_failure()
+        .await;
+    assert_eq!(response.status_code(), 400);
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mindflow_actions")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "neither action should have been stored");
+}
+
+#[tokio::test]
+async fn capture_and_recategorize_ignore_foreign_parents_and_categories() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_mindflow::MindFlowApp)]).await;
+    app.login_as("me", "me").await;
+    let (their_thought, their_cat) = foreign_thought_and_category(&app).await;
+
+    app.server
+        .post("/mindflow/capture")
+        .form(&serde_json::json!({
+            "content": "grafted",
+            "category_id": their_cat.to_string(),
+            "parent_thought_id": their_thought.to_string(),
+        }))
+        .await;
+    let (id, cat, parent): (i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT id, category_id, parent_thought_id FROM mindflow_thoughts WHERE content = 'grafted'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!((cat, parent), (None, None));
+
+    app.server
+        .post(&format!("/mindflow/thoughts/{id}/recategorize"))
+        .form(&serde_json::json!({"category_id": their_cat.to_string()}))
+        .expect_failure()
+        .await;
+    let cat: Option<i64> =
+        sqlx::query_scalar("SELECT category_id FROM mindflow_thoughts WHERE id = ?")
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        cat, None,
+        "recategorize must not accept another user's category"
+    );
+
+    // A foreign child hanging off my thought must not show in my tree.
+    sqlx::query("UPDATE mindflow_thoughts SET parent_thought_id = ? WHERE id = ?")
+        .bind(id)
+        .bind(their_thought)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let body = app
+        .server
+        .get(&format!("/mindflow/thoughts/{id}"))
+        .await
+        .text();
+    assert!(!body.contains("their secret"));
+}
+
+#[tokio::test]
+async fn add_comment_on_a_foreign_thought_is_404() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_mindflow::MindFlowApp)]).await;
+    app.login_as("me", "me").await;
+    let (theirs, _) = foreign_thought_and_category(&app).await;
+    sqlx::query("INSERT INTO mindflow_comments (thought_id, content) VALUES (?, 'private note')")
+        .bind(theirs)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let response = app
+        .server
+        .post(&format!("/mindflow/thoughts/{theirs}/comment"))
+        .form(&serde_json::json!({"content": "hi"}))
+        .expect_failure()
+        .await;
+    assert_eq!(response.status_code(), 404);
+    assert!(!response.text().contains("private note"));
+}
+
+#[tokio::test]
+async fn user_markup_is_escaped_on_every_page() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_mindflow::MindFlowApp)]).await;
+    app.login_as("me", "me").await;
+    let me: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'me'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    const X: &str = "<b id=x>";
+    let cat: i64 = sqlx::query_scalar(
+        "INSERT INTO mindflow_categories (user_id, name, color, icon) VALUES (?1, ?2, ?2, ?2) RETURNING id",
+    )
+    .bind(me)
+    .bind(X)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let thought: i64 = sqlx::query_scalar(
+        "INSERT INTO mindflow_thoughts (user_id, category_id, content) VALUES (?, ?, ?) RETURNING id",
+    )
+    .bind(me)
+    .bind(cat)
+    .bind(X)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO mindflow_thoughts (user_id, parent_thought_id, content) VALUES (?1, ?2, ?3), (?1, NULL, ?3)")
+        .bind(me)
+        .bind(thought)
+        .bind(X)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mindflow_comments (thought_id, content) VALUES (?, ?)")
+        .bind(thought)
+        .bind(X)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mindflow_actions (thought_id, user_id, title, priority, due_date) VALUES (?1, ?2, ?3, ?3, ?3)")
+        .bind(thought)
+        .bind(me)
+        .bind(X)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let detail = format!("/mindflow/thoughts/{thought}");
+    for path in [
+        detail.as_str(),
+        "/mindflow/inbox",
+        "/mindflow/actions",
+        "/mindflow/categories",
+        "/mindflow",
+    ] {
+        let body = app.server.get(path).await.text();
+        assert!(!body.contains(X), "{path} renders user markup unescaped");
+        assert!(
+            body.contains("&lt;b id=x&gt;"),
+            "{path} lost the escaped value"
+        );
+    }
+
+    let response = app
+        .server
+        .post(&format!("/mindflow/thoughts/{thought}/comment"))
+        .form(&serde_json::json!({"content": X}))
+        .await;
+    assert!(!response.text().contains(X));
+}

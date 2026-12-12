@@ -1,6 +1,7 @@
 use axum::{
     Extension, Form, Router,
     extract::Path,
+    http::StatusCode,
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
 };
@@ -8,6 +9,7 @@ use serde::Deserialize;
 
 use super::mindflow_nav;
 use myapps_core::auth::UserId;
+use myapps_core::components::html_escape;
 use myapps_core::i18n::Lang;
 use myapps_core::layout::render_page;
 use myapps_core::routes::AppState;
@@ -58,7 +60,7 @@ async fn list(
 
     let mut items = String::new();
     for c in &categories {
-        let icon = c.icon.as_deref().unwrap_or("");
+        let icon = html_escape(c.icon.as_deref().unwrap_or(""));
         let archived_class = if c.archived != 0 {
             " category-archived"
         } else {
@@ -126,8 +128,8 @@ async fn list(
                 </form>
             </div>"##,
             id = c.id,
-            name = c.name,
-            color = c.color,
+            name = html_escape(&c.name),
+            color = html_escape(&c.color),
             count = c.thought_count,
             thoughts = t.cat_thoughts,
             edit = t.cat_edit,
@@ -199,6 +201,11 @@ async fn list(
     ))
 }
 
+/// `<input type="color">` always posts `#rrggbb`; anything else is forged.
+fn is_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Deserialize)]
 struct CreateForm {
     name: String,
@@ -210,7 +217,10 @@ async fn create(
     state: axum::extract::State<AppState>,
     Extension(user_id): Extension<UserId>,
     Form(form): Form<CreateForm>,
-) -> impl IntoResponse {
+) -> Result<Redirect, StatusCode> {
+    if !is_hex_color(&form.color) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let base = &state.config.base_path;
     let icon = form.icon.as_deref().filter(|s| !s.is_empty());
     sqlx::query("INSERT INTO mindflow_categories (user_id, name, color, icon) VALUES (?, ?, ?, ?)")
@@ -221,7 +231,7 @@ async fn create(
         .execute(&state.pool)
         .await
         .ok();
-    Redirect::to(&format!("{base}/mindflow/categories"))
+    Ok(Redirect::to(&format!("{base}/mindflow/categories")))
 }
 
 #[derive(Deserialize)]
@@ -236,7 +246,10 @@ async fn edit(
     Extension(user_id): Extension<UserId>,
     Path(id): Path<i64>,
     Form(form): Form<EditForm>,
-) -> impl IntoResponse {
+) -> Result<Redirect, StatusCode> {
+    if !is_hex_color(&form.color) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let base = &state.config.base_path;
     let icon = form.icon.as_deref().filter(|s| !s.is_empty());
     sqlx::query(
@@ -250,7 +263,7 @@ async fn edit(
     .execute(&state.pool)
     .await
     .ok();
-    Redirect::to(&format!("{base}/mindflow/categories"))
+    Ok(Redirect::to(&format!("{base}/mindflow/categories")))
 }
 
 async fn archive(

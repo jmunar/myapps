@@ -11,7 +11,7 @@ pub async fn add_transaction(
     amount: f64,
 ) -> Result<(), sqlx::Error> {
     let external_id = format!("cmd-{}", uuid::Uuid::new_v4());
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
 
     sqlx::query(
         "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description) \

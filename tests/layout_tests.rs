@@ -625,3 +625,33 @@ async fn the_service_worker_is_served_where_the_register_script_looks_for_it() {
             .contains("navigator.serviceWorker")
     );
 }
+
+#[tokio::test]
+async fn command_bar_escapes_what_an_app_returns() {
+    let app = myapps_test_harness::spawn_app_with(
+        myapps::all_app_instances(),
+        myapps_test_harness::Options {
+            llama_server_url: "http://127.0.0.1:9".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    app.login_as("testuser", "testpass").await;
+
+    let intent = serde_json::json!({
+        "action": "mindflow.capture_thought",
+        "params": {"content": "<img src=x onerror=alert(1)>"},
+        "confidence": 1.0,
+    });
+    let body = app
+        .server
+        .post("/command/execute")
+        .form(&[("intent", intent.to_string())])
+        .await
+        .text();
+    assert!(
+        body.contains("&lt;img src=x onerror=alert(1)&gt;"),
+        "{body}"
+    );
+    assert!(!body.contains("<img"), "{body}");
+}

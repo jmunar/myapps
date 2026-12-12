@@ -453,7 +453,7 @@ async fn create(
         None
     };
 
-    super::ops::create_input(
+    match super::ops::create_input(
         &state.pool,
         user_id.0,
         row_set_id,
@@ -462,8 +462,14 @@ async fn create(
         &form.csv_data,
     )
     .await
-    .ok();
-    Redirect::to(&format!("{base}/forms"))
+    {
+        Ok(true) => Redirect::to(&format!("{base}/forms")).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!("DB insert failed: {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 async fn view(
@@ -499,12 +505,14 @@ async fn view(
     };
 
     // Look up the form type's columns so the JS knows each column's input control.
-    let ft_row: Option<(String, String)> =
-        sqlx::query_as("SELECT name, columns_json FROM form_input_form_types WHERE id = ?")
-            .bind(inp.form_type_id)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
+    let ft_row: Option<(String, String)> = sqlx::query_as(
+        "SELECT name, columns_json FROM form_input_form_types WHERE id = ? AND user_id = ?",
+    )
+    .bind(inp.form_type_id)
+    .bind(user_id.0)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
     let (ft_name, columns_json) = ft_row
         .map(|(n, j)| (Some(n), j))
         .unwrap_or((None, "[]".to_string()));
@@ -565,6 +573,7 @@ async fn view(
                     </div>
                 </th>"##,
                 col = html_escape(col),
+                col_type = html_escape(col_type),
                 sort_asc = t.inp_sort_asc,
                 sort_desc = t.inp_sort_desc,
             ));
@@ -589,11 +598,14 @@ async fn view(
     table_html.push_str("</table>");
 
     let rs_label: Option<String> = match inp.row_set_id {
-        Some(rsid) => sqlx::query_scalar("SELECT label FROM form_input_row_sets WHERE id = ?")
-            .bind(rsid)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None),
+        Some(rsid) => {
+            sqlx::query_scalar("SELECT label FROM form_input_row_sets WHERE id = ? AND user_id = ?")
+                .bind(rsid)
+                .bind(user_id.0)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None)
+        }
         None => None,
     };
 
@@ -757,6 +769,10 @@ impl RowRenderCtx<'_> {
                 let (url, text) = parse_link_value(field);
                 let display = if url.is_empty() {
                     String::new()
+                } else if !is_web_url(url) {
+                    // `javascript:` and friends arrive via CSV upload or a
+                    // forged save; shown, never followed.
+                    html_escape(url)
                 } else {
                     let display_text = if text.is_empty() {
                         t.link_default_text
@@ -776,6 +792,7 @@ impl RowRenderCtx<'_> {
             } else {
                 out.push_str(&format!(
                     r#"<td class="{cell_class}" data-row="{r}" data-col="{c}" data-type="{col_type}">{field}</td>"#,
+                    col_type = html_escape(col_type),
                     field = html_escape(field),
                 ));
             }
@@ -859,6 +876,12 @@ fn parse_link_value(value: &str) -> (&str, &str) {
         Some((u, t)) => (u, t),
         None => (value, ""),
     }
+}
+
+/// Only `http:` and `https:` link cells become anchors.
+fn is_web_url(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 /// Parse a CSV body into rows, treating `\n` inside quoted fields as part of
@@ -1064,19 +1087,9 @@ async fn update_cell(
         Err(_) => return StatusCode::BAD_REQUEST,
     };
 
-    let res = sqlx::query("UPDATE form_input_inputs SET csv_data = ? WHERE id = ? AND user_id = ?")
-        .bind(&updated)
-        .bind(id)
-        .bind(user_id.0)
-        .execute(&state.pool)
-        .await;
-
-    match res {
-        Ok(_) => StatusCode::NO_CONTENT,
-        Err(e) => {
-            tracing::error!("DB update failed: {e:#}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+    match save_csv(&state.pool, id, user_id.0, &csv_data, &updated).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(code) => code,
     }
 }
 
@@ -1110,23 +1123,23 @@ async fn load_editable_input(
     Ok((csv_data, form_type_id))
 }
 
+/// `ops::replace_csv` as a status: a CSV that changed since `previous` was
+/// read is a 409, and the client reloads to the stored version.
 async fn save_csv(
     pool: &sqlx::SqlitePool,
     id: i64,
     user_id: i64,
+    previous: &str,
     csv_data: &str,
 ) -> Result<(), StatusCode> {
-    sqlx::query("UPDATE form_input_inputs SET csv_data = ? WHERE id = ? AND user_id = ?")
-        .bind(csv_data)
-        .bind(id)
-        .bind(user_id)
-        .execute(pool)
-        .await
-        .map_err(|e| {
+    match super::ops::replace_csv(pool, user_id, id, previous, csv_data).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(StatusCode::CONFLICT),
+        Err(e) => {
             tracing::error!("DB update failed: {e:#}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    Ok(())
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 /// Append an empty row and respond with just that row's markup, rendered by the
@@ -1147,16 +1160,18 @@ async fn add_row(
         Ok(v) => v,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    if let Err(code) = save_csv(&state.pool, id, user_id.0, &updated).await {
+    if let Err(code) = save_csv(&state.pool, id, user_id.0, &csv_data, &updated).await {
         return code.into_response();
     }
 
-    let columns_json: Option<String> =
-        sqlx::query_scalar("SELECT columns_json FROM form_input_form_types WHERE id = ?")
-            .bind(form_type_id)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
+    let columns_json: Option<String> = sqlx::query_scalar(
+        "SELECT columns_json FROM form_input_form_types WHERE id = ? AND user_id = ?",
+    )
+    .bind(form_type_id)
+    .bind(user_id.0)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
     let ft_columns: Vec<ColumnDef> =
         serde_json::from_str(columns_json.as_deref().unwrap_or("[]")).unwrap_or_default();
 
@@ -1197,7 +1212,7 @@ async fn delete_row(
         Ok(s) => s,
         Err(_) => return StatusCode::BAD_REQUEST,
     };
-    match save_csv(&state.pool, id, user_id.0, &updated).await {
+    match save_csv(&state.pool, id, user_id.0, &csv_data, &updated).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(code) => code,
     }
@@ -1227,7 +1242,7 @@ async fn move_row(
     if updated == csv_data {
         return StatusCode::NO_CONTENT;
     }
-    match save_csv(&state.pool, id, user_id.0, &updated).await {
+    match save_csv(&state.pool, id, user_id.0, &csv_data, &updated).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(code) => code,
     }
@@ -1352,7 +1367,7 @@ async fn create_from_csv(
 
     let stored_row_set_id = if fixed_rows { row_set_id } else { None };
 
-    if let Err(e) = super::ops::create_input(
+    match super::ops::create_input(
         &state.pool,
         user_id.0,
         stored_row_set_id,
@@ -1362,8 +1377,16 @@ async fn create_from_csv(
     )
     .await
     {
-        tracing::error!("DB insert failed: {e:#}");
-        return render_csv_error(&state.config, lang, "Database error.").into_response();
+        Ok(true) => {}
+        // Both ids were checked above; only a concurrent delete gets here.
+        Ok(false) => {
+            return render_csv_error(&state.config, lang, t.inp_csv_err_no_form_type)
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!("DB insert failed: {e:#}");
+            return render_csv_error(&state.config, lang, "Database error.").into_response();
+        }
     }
 
     Redirect::to(&format!("{base}/forms")).into_response()

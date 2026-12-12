@@ -49,6 +49,27 @@ struct FormTypeRow {
     fixed_rows: bool,
 }
 
+/// Columns as posted by the editor: blank names dropped, and any type other
+/// than the four the grid knows stored as text, since the type is echoed
+/// into markup and picks the cell's input control.
+fn clean_columns(json: &str) -> Vec<ColumnDef> {
+    parse_columns(json)
+        .into_iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| {
+            let col_type = match c.col_type.as_str() {
+                "number" | "bool" | "link" => c.col_type,
+                _ => "text".to_string(),
+            };
+            ColumnDef {
+                name: c.name.trim().to_string(),
+                multiline: c.multiline && col_type == "text",
+                col_type,
+            }
+        })
+        .collect()
+}
+
 fn parse_columns(json: &str) -> Vec<ColumnDef> {
     serde_json::from_str(json).unwrap_or_default()
 }
@@ -244,16 +265,7 @@ async fn create(
     Form(form): Form<CreateForm>,
 ) -> impl IntoResponse {
     let base = &state.config.base_path;
-    let columns: Vec<ColumnDef> = serde_json::from_str::<Vec<ColumnDef>>(&form.columns)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| ColumnDef {
-            name: c.name.trim().to_string(),
-            multiline: c.multiline && c.col_type == "text",
-            col_type: c.col_type,
-        })
-        .collect();
+    let columns = clean_columns(&form.columns);
     let json = serde_json::to_string(&columns).unwrap_or_default();
     let fixed_rows = form.fixed_rows.is_some();
 
@@ -442,16 +454,7 @@ async fn edit(
     Form(form): Form<EditForm>,
 ) -> impl IntoResponse {
     let base = &state.config.base_path;
-    let columns: Vec<ColumnDef> = serde_json::from_str::<Vec<ColumnDef>>(&form.columns)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| ColumnDef {
-            name: c.name.trim().to_string(),
-            multiline: c.multiline && c.col_type == "text",
-            col_type: c.col_type,
-        })
-        .collect();
+    let columns = clean_columns(&form.columns);
     let json = serde_json::to_string(&columns).unwrap_or_default();
     let fixed_rows = form.fixed_rows.is_some();
 

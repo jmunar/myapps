@@ -37,6 +37,9 @@ pub struct Options {
     pub build_timestamp: String,
     /// Trusted reverse-proxy header that stands in for a password login.
     pub auth_sso_header: Option<String>,
+    /// Non-empty mounts the command bar routes. Nothing is ever sent there by
+    /// `/command/execute`, which does not call the LLM.
+    pub llama_server_url: String,
 }
 
 /// Spin up a fresh app instance with the given apps and an in-memory SQLite database.
@@ -87,7 +90,7 @@ pub async fn spawn_app_with(apps: Vec<Box<dyn App>>, opts: Options) -> TestApp {
         file_clipboard_user_quota_bytes: 20 * 1024 * 1024,
         file_clipboard_min_free_bytes: 0,
         deploy_apps: opts.deploy_apps,
-        llama_server_url: String::new(),
+        llama_server_url: opts.llama_server_url,
         seed: false,
         cleanup_inactive_days: 0,
         static_version: String::new(),

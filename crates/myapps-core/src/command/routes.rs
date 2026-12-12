@@ -1,5 +1,6 @@
 use super::{CommandIntent, collect_commands, validate_intent};
 use crate::auth::UserId;
+use crate::components::html_escape;
 use crate::i18n::{self, Lang};
 use crate::routes::AppState;
 use axum::extract::{Extension, Multipart};
@@ -32,8 +33,6 @@ async fn interpret(
     if input.is_empty() {
         return Html(String::new());
     }
-
-    tracing::info!("Command interpret: \"{input}\"");
 
     // Check LLM availability
     if !state.config.llm_enabled() {
@@ -84,8 +83,9 @@ async fn interpret(
             if let Err(err) = validate_intent(intent, &actions) {
                 tracing::warn!("Validation failed: {err}");
                 return Html(format!(
-                    r#"<div class="command-error">{}: {err}</div>"#,
-                    t.cmd_error
+                    r#"<div class="command-error">{}: {}</div>"#,
+                    t.cmd_error,
+                    html_escape(&err)
                 ));
             }
             render_confirmation(intent, &actions, &state.config.base_path, lang)
@@ -93,8 +93,9 @@ async fn interpret(
         Err(ref err) => {
             tracing::error!("LLM inference failed: {err}");
             Html(format!(
-                r#"<div class="command-error">{}: {err}</div>"#,
-                t.cmd_error
+                r#"<div class="command-error">{}: {}</div>"#,
+                t.cmd_error,
+                html_escape(&err.to_string())
             ))
         }
     }
@@ -113,7 +114,7 @@ fn render_confirmation(
         .iter()
         .find(|a| format!("{}.{}", a.app, a.name) == intent.action);
 
-    let description = action.map_or(&intent.action as &str, |a| a.description);
+    let description = html_escape(action.map_or(&intent.action as &str, |a| a.description));
     let app_name = action.map_or("", |a| a.app);
 
     let params_summary: Vec<String> = intent
@@ -124,17 +125,17 @@ fn render_confirmation(
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            format!("<strong>{k}</strong>: {display}")
+            format!(
+                "<strong>{}</strong>: {}",
+                html_escape(k),
+                html_escape(&display)
+            )
         })
         .collect();
 
     let intent_json = serde_json::to_string(intent).unwrap_or_default();
     // HTML-escape the JSON for safe embedding in a hidden input
-    let intent_escaped = intent_json
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let intent_escaped = html_escape(&intent_json);
 
     Html(format!(
         r##"<div class="command-confirm">
@@ -191,8 +192,9 @@ async fn execute(
     let actions = collect_commands(&state.apps);
     if let Err(err) = validate_intent(&intent, &actions) {
         return Html(format!(
-            r#"<div class="command-error">{}: {err}</div>"#,
-            t.cmd_error
+            r#"<div class="command-error">{}: {}</div>"#,
+            t.cmd_error,
+            html_escape(&err)
         ));
     }
 
@@ -221,7 +223,10 @@ async fn execute(
     match result {
         Ok(cmd_result) => {
             if let Some(url) = &cmd_result.redirect {
-                return Html(format!(r#"<script>window.location="{url}";</script>"#));
+                return Html(crate::components::call_script(
+                    "window.location.assign",
+                    &serde_json::Value::String(url.clone()),
+                ));
             }
             let class = if cmd_result.success {
                 "command-success"
@@ -230,12 +235,13 @@ async fn execute(
             };
             Html(format!(
                 r#"<div class="{class}">{msg}</div>"#,
-                msg = cmd_result.message
+                msg = html_escape(&cmd_result.message)
             ))
         }
         Err(err) => Html(format!(
-            r#"<div class="command-error">{}: {err}</div>"#,
-            t.cmd_error
+            r#"<div class="command-error">{}: {}</div>"#,
+            t.cmd_error,
+            html_escape(&err)
         )),
     }
 }
@@ -271,21 +277,12 @@ async fn transcribe(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let file_id = uuid::Uuid::new_v4();
     let path = dir.join(format!("{file_id}.webm"));
-    tokio::fs::write(&path, &bytes)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Err(e) = tokio::fs::write(&path, &bytes).await {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
 
-    // Convert + transcribe
-    let wav_path = crate::services::whisper::convert_to_wav(&path)
+    crate::services::whisper::transcribe_clip(&state.config, &path, model)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let text = crate::services::whisper::transcribe(&state.config, &wav_path, model)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Cleanup temp files
-    let _ = tokio::fs::remove_file(&path).await;
-    let _ = tokio::fs::remove_file(&wav_path).await;
-
-    Ok(text)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }

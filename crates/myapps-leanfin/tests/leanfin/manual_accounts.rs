@@ -196,12 +196,13 @@ async fn value_update_records_balance_snapshot() {
     .await
     .unwrap();
 
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let response = app
         .server
         .post(&format!("/leanfin/accounts/manual/{id}/value"))
         .form(&serde_json::json!({
             "value": "17500.00",
-            "date": "2026-03-13",
+            "date": today,
         }))
         .expect_failure()
         .await;
@@ -221,9 +222,10 @@ async fn value_update_records_balance_snapshot() {
 
     // Verify balance_snapshots entry created
     let (db_balance,): (f64,) = sqlx::query_as(
-        "SELECT balance FROM leanfin_balance_snapshots WHERE account_id = ? AND date = '2026-03-13' AND balance_type = 'MANUAL'",
+        "SELECT balance FROM leanfin_balance_snapshots WHERE account_id = ? AND date = ? AND balance_type = 'MANUAL'",
     )
     .bind(id)
+    .bind(&today)
     .fetch_one(&app.pool)
     .await
     .unwrap();
@@ -231,6 +233,51 @@ async fn value_update_records_balance_snapshot() {
         (db_balance - 17500.0).abs() < 0.01,
         "balance snapshot not recorded: {db_balance}"
     );
+}
+
+#[tokio::test]
+async fn backdated_value_records_history_without_changing_current_balance() {
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_leanfin::LeanFinApp)]).await;
+    app.seed_and_login(&myapps_leanfin::LeanFinApp).await;
+
+    let (id, before): (i64, f64) = sqlx::query_as(
+        "SELECT id, balance_amount FROM leanfin_accounts WHERE account_type = 'manual' AND account_name = 'Stock Portfolio'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    // Seeded snapshots run up to today, so this date is in the past.
+    app.server
+        .post(&format!("/leanfin/accounts/manual/{id}/value"))
+        .form(&serde_json::json!({"value": "1.00", "date": "2020-01-01"}))
+        .expect_failure()
+        .await;
+    // And a date that is not one is refused outright.
+    app.server
+        .post(&format!("/leanfin/accounts/manual/{id}/value"))
+        .form(&serde_json::json!({"value": "2.00", "date": "9999-99-99x"}))
+        .expect_failure()
+        .await;
+
+    let after: f64 = sqlx::query_scalar("SELECT balance_amount FROM leanfin_accounts WHERE id = ?")
+        .bind(id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after, before,
+        "a back-dated value overwrote the current balance"
+    );
+
+    let dates: Vec<String> = sqlx::query_scalar(
+        "SELECT date FROM leanfin_balance_snapshots WHERE account_id = ? AND balance IN (1.0, 2.0)",
+    )
+    .bind(id)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(dates, vec!["2020-01-01".to_string()]);
 }
 
 #[tokio::test]

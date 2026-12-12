@@ -16,6 +16,35 @@
     var lblMoveRow = cfg.labels.moveRow;
     var lblMoveRowOff = cfg.labels.moveRowOff;
 
+    // Every request that addresses rows by CSV line index (cell saves, adds,
+    // deletes, moves) runs through this one queue, and reads its data-row
+    // inside its task: by then every earlier request has landed and renumbered
+    // the DOM, so the index sent is the one the server holds.
+    var moving = Promise.resolve();
+    // Requests queued or in flight. Reordering is off while any is pending: a
+    // drag renumbers the rows on screen at once, so a save queued before it
+    // would read the new number and land in the wrong row.
+    var pending = 0;
+    function enqueue(task) {
+        pending++;
+        refreshReorderState();
+        var p = moving.then(task);
+        moving = p.then(null, function() {}).then(function() {  // a failed task must not jam the queue
+            pending--;
+            refreshReorderState();
+        });
+        return p;
+    }
+    // 409: the stored CSV changed under this page (another tab, a lost race),
+    // so nothing on it can be trusted. Reload to the stored version, and
+    // stall the queue so nothing computed against the stale page goes out.
+    function reloadOnConflict(res) {
+        if (res.status !== 409) return res;
+        alert(lblRowOpFailed);
+        location.reload();
+        return new Promise(function() {});
+    }
+
     // ── Sort & search ──────────────────────────────────────────
     // Operates purely on the DOM. Cells keep their original
     // data-row/data-col, so saves still hit the underlying CSV row
@@ -138,7 +167,15 @@
         var parsed = parseLinkValue(value);
         var url = parsed[0], text = parsed[1] || lblLinkDefault;
         if (!url) return '';
-        var a = document.createElement('a');
+        var a;
+        // Mirrors the server's render: only http(s) becomes a link, so a
+        // `javascript:` URL is shown as text and never followed.
+        if (!/^https?:\/\//i.test(url.trim())) {
+            a = document.createElement('span');
+            a.textContent = url;
+            return a.outerHTML;
+        }
+        a = document.createElement('a');
         a.href = url;
         a.target = '_blank';
         a.rel = 'noopener';
@@ -163,19 +200,25 @@
         if (modal && modal.close) modal.close();
     });
 
+    function postCell(cell, newValue) {
+        return enqueue(function() {
+            var body = 'row=' + encodeURIComponent(cell.dataset.row)
+                + '&col=' + encodeURIComponent(cell.dataset.col)
+                + '&value=' + encodeURIComponent(newValue);
+            return fetch(saveUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: body,
+                credentials: 'same-origin',
+            }).then(reloadOnConflict);
+        });
+    }
+
     function saveLink(cell, newValue) {
         var oldValue = cell.dataset.value || '';
         cell.dataset.value = newValue;
         cell.innerHTML = renderLinkCellHtml(newValue);
-        var body = 'row=' + encodeURIComponent(cell.dataset.row)
-            + '&col=' + encodeURIComponent(cell.dataset.col)
-            + '&value=' + encodeURIComponent(newValue);
-        fetch(saveUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: body,
-            credentials: 'same-origin',
-        }).then(function(res) {
+        postCell(cell, newValue).then(function(res) {
             if (!res.ok) {
                 alert('Save failed (' + res.status + ')');
                 cell.dataset.value = oldValue;
@@ -281,15 +324,7 @@
     }
 
     function save(cell, newValue) {
-        var body = 'row=' + encodeURIComponent(cell.dataset.row)
-            + '&col=' + encodeURIComponent(cell.dataset.col)
-            + '&value=' + encodeURIComponent(newValue);
-        fetch(saveUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: body,
-            credentials: 'same-origin',
-        }).then(function(res) {
+        postCell(cell, newValue).then(function(res) {
             if (res.ok) {
                 valueEl(cell).textContent = newValue;
             } else {
@@ -348,28 +383,28 @@
         var g = rowGroups[idx];
         if (!rowIsEmpty(g) && !confirm(lblDeleteRow)) return;
         btn.disabled = true;
-        // Queued behind any pending move, so the row index it sends is the
-        // one the server holds by then.
-        moving.then(function() {
+        // The row is removed and the rest renumbered inside the task, before
+        // the next queued request reads its index.
+        enqueue(function() {
             return fetch(delRowUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 body: 'row=' + encodeURIComponent(main.dataset.row),
                 credentials: 'same-origin',
-            });
-        }).then(function(res) {
-            if (!res.ok) {
+            }).then(reloadOnConflict).then(function(res) {
+                if (!res.ok) {
+                    btn.disabled = false;
+                    alert(lblRowOpFailed + ' (' + res.status + ')');
+                    return;
+                }
+                rowGroups = rowGroups.filter(function(o) { return o !== g; });
+                main.remove();
+                if (g.follow) g.follow.remove();
+                reindexRows();
+            }, function() {
                 btn.disabled = false;
-                alert(lblRowOpFailed + ' (' + res.status + ')');
-                return;
-            }
-            rowGroups = rowGroups.filter(function(o) { return o !== g; });
-            main.remove();
-            if (g.follow) g.follow.remove();
-            reindexRows();
-        }).catch(function() {
-            btn.disabled = false;
-            alert(lblRowOpFailed);
+                alert(lblRowOpFailed);
+            });
         });
     });
 
@@ -379,27 +414,30 @@
         // The failure alert covers the request only. By the time the
         // markup comes back the row is already stored, so a later DOM
         // error must not tell the user the row was not added.
-        fetch(addRowUrl, { method: 'POST', credentials: 'same-origin' })
-            .then(function(res) {
-                if (!res.ok) throw new Error(res.status);
-                return res.text();
-            })
-            .catch(function() {
-                alert(lblRowOpFailed);
-                return null;
-            })
-            .then(function(html) {
-                addRowBtn.disabled = false;
-                if (html === null) return;
-                tbody.insertAdjacentHTML('beforeend', html);
-                var mains = tbody.querySelectorAll('tr.ci-main-row');
-                var main = mains[mains.length - 1];
-                var follow = tbody.querySelector('tr.ci-multiline-row[data-row="' + main.dataset.row + '"]');
-                rowGroups.push({ main: main, follow: follow });
-                refreshReorderState();
-                // Deliberately not re-sorted or re-filtered: a new blank
-                // row must stay visible so it can be filled in.
-            });
+        // The row joins rowGroups inside the task, so a delete queued after
+        // it renumbers the new row too.
+        enqueue(function() {
+            return fetch(addRowUrl, { method: 'POST', credentials: 'same-origin' })
+                .then(reloadOnConflict)
+                .then(function(res) {
+                    if (!res.ok) throw new Error(res.status);
+                    return res.text();
+                })
+                .then(function(html) {
+                    addRowBtn.disabled = false;
+                    tbody.insertAdjacentHTML('beforeend', html);
+                    var mains = tbody.querySelectorAll('tr.ci-main-row');
+                    var main = mains[mains.length - 1];
+                    var follow = tbody.querySelector('tr.ci-multiline-row[data-row="' + main.dataset.row + '"]');
+                    rowGroups.push({ main: main, follow: follow });
+                    refreshReorderState();
+                    // Deliberately not re-sorted or re-filtered: a new blank
+                    // row must stay visible so it can be filled in.
+                }, function() {
+                    addRowBtn.disabled = false;
+                    alert(lblRowOpFailed);
+                });
+        });
     });
 
     // ── Move rows (dynamic inputs only) ────────────────────────
@@ -415,12 +453,9 @@
     var EDGE = 56;  // px from the viewport edge where a drag scrolls the page
     var STEP = 12;  // px scrolled per pointermove there
     var drag = null;  // { g, from, pointerId, handle }
-    // Moves go out one after another: each is computed against the order
-    // the previous one leaves on the server.
-    var moving = Promise.resolve();
 
     function reorderOff() {
-        return !!activeSort || !!activeSearch;
+        return !!activeSort || !!activeSearch || pending > 0;
     }
 
     function refreshReorderState() {
@@ -467,7 +502,7 @@
         rowGroups = domOrder();
         reindexRows();
         var body = 'from=' + (from + 1) + '&to=' + (to + 1);  // CSV line 0 is the header
-        moving = moving.then(function() {
+        enqueue(function() {
             return fetch(moveRowUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -475,13 +510,13 @@
                 credentials: 'same-origin',
             }).then(function(res) {
                 if (!res.ok) throw new Error(res.status);
+            }).catch(function() {
+                // The page no longer matches what is stored, and any queued
+                // request was computed against it: reload to the stored order.
+                alert(lblRowOpFailed);
+                location.reload();
+                return new Promise(function() {});  // drop everything queued after
             });
-        }).catch(function() {
-            // The page no longer matches what is stored, and any queued
-            // move was computed against it: reload to the stored order.
-            alert(lblRowOpFailed);
-            location.reload();
-            return new Promise(function() {});  // drop everything queued after
         });
     }
 

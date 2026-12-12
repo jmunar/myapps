@@ -27,6 +27,11 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// a slow upload in flight is never deleted out from under itself.
 const PART_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Grace period before a finished file with no row is collected. An upload
+/// renames `<uuid>.part` to `<uuid>` *before* inserting its row, so a sweep in
+/// that window must not mistake the fresh file for an orphan.
+const FINAL_GRACE: Duration = Duration::from_secs(10 * 60);
+
 pub async fn sweep(pool: &SqlitePool, base_dir: &str) -> Result<()> {
     let expired = delete_expired(pool, base_dir).await?;
     let orphans = collect_orphans(pool, base_dir).await?;
@@ -84,8 +89,9 @@ async fn collect_orphans(pool: &SqlitePool, base_dir: &str) -> Result<usize> {
             continue;
         }
 
+        // Empty user directories are left in place: removing one races an
+        // upload between its `create_dir_all` and `File::create`.
         let mut files = tokio::fs::read_dir(user_dir.path()).await?;
-        let mut left_behind = 0;
         while let Some(entry) = files.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
 
@@ -94,11 +100,10 @@ async fn collect_orphans(pool: &SqlitePool, base_dir: &str) -> Result<usize> {
                 // flight, and never one whose final file has since been recorded.
                 !known.contains(stem) && older_than(&entry, PART_GRACE).await
             } else {
-                !known.contains(&name)
+                !known.contains(&name) && older_than(&entry, FINAL_GRACE).await
             };
 
             if !stale {
-                left_behind += 1;
                 continue;
             }
 
@@ -108,19 +113,12 @@ async fn collect_orphans(pool: &SqlitePool, base_dir: &str) -> Result<usize> {
                     removed += 1;
                 }
                 Err(e) => {
-                    left_behind += 1;
                     tracing::warn!(
                         "FileClipboard: could not remove orphan {}: {e}",
                         entry.path().display()
                     );
                 }
             }
-        }
-
-        // A user whose files are all gone (deleted account, expired clipboard)
-        // leaves an empty directory behind.
-        if left_behind == 0 {
-            let _ = tokio::fs::remove_dir(user_dir.path()).await;
         }
     }
 

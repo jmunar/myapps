@@ -11,7 +11,7 @@ pub mod ops;
 pub mod period;
 pub mod services;
 pub mod settings;
-mod sync_handler;
+pub mod sync_handler;
 mod transactions;
 
 use axum::Router;

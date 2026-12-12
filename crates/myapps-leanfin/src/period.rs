@@ -163,7 +163,7 @@ impl Periods {
         self.periods
             .first()
             .map(|p| p.start)
-            .unwrap_or_else(|| chrono::Utc::now().date_naive())
+            .unwrap_or_else(|| chrono::Local::now().date_naive())
     }
 
     pub fn ends(&self) -> Vec<String> {
