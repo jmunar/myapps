@@ -281,8 +281,17 @@ is an accelerator, never the only backend.
 
 New things for the nucbox play in `../infra/ansible/playbooks/site.yml`:
 
-1. **`whisper_server` role.** whisper.cpp built with Vulkan (AUR
-   `whisper.cpp-vulkan` or a git build in the style of `llama_cpp_git`), one
+Binaries and models for both services live under `/opt`, like the odroid's
+`/opt/llama.cpp/models`, not in `~/.local` or `~/Models`. The home directory
+is mode 0700 and hidden by the units' own `ProtectHome=yes`, so a service
+could not read anything kept there. Models downloaded to `~/Models` are
+copied in.
+
+1. **`whisper_server` role.** whisper.cpp built from git with
+   `-DGGML_VULKAN=1` and its own ggml linked statically, installed to
+   `/opt/whisper.cpp`. There is no AUR `whisper.cpp-vulkan`, and
+   `extra/whisper-cpp` shares the `ggml` that `llama.cpp-vulkan` provides,
+   which would tie whisper-server to every llama.cpp upgrade. One
    model (`ggml-large-v3-turbo`, about 1.6 GB, a good speed/quality trade-off
    on an iGPU) and a systemd unit
    `whisper-server --host 0.0.0.0 --port 8082 --convert -m …` with
@@ -295,7 +304,8 @@ New things for the nucbox play in `../infra/ansible/playbooks/site.yml`:
    model, separate from Javier's ad-hoc `llama-server-git` use. The odroid's
    `llama_server` role is binary-download based and aarch64. The nucbox
    already has `/usr/bin/llama-server` from the AUR package, so this is a unit
-   file, not a new install.
+   file plus the model: Qwen2.5-7B-Instruct is not on the box yet, so it is a
+   new 4.7 GB download into `/opt/llama.cpp/models`.
 3. **Access: the odroid only.** whisper-server has no authentication, and
    audio is private. Both units get `IPAddressDeny=any` plus
    `IPAddressAllow=<odroid IP>` (systemd's per-unit eBPF filter), which
@@ -410,7 +420,11 @@ it becomes `DEPLOY_*`) and the table in `docs/deployment.md`.
   is why the fallback has to be solid. While they are stopped, uploads
   should pick a local model: a `nucbox` job would wait 180 s for a port that
   never opens, then run locally. Both units get `OOMScoreAdjust=1000`,
-  so if memory runs out the kernel kills them first, not his work. Phase 1
+  so if system RAM runs out the kernel kills them first, not his work. That
+  doesn't protect GTT: the 23 GiB the iGPU may borrow is a separate cap that
+  no OOM kill frees. While the services hold their share of it, a GPU model
+  of Javier's that used to fill GTT fails to load instead, and stopping the
+  services is the remedy. Phase 1
   measures the real cost as the change in
   `/sys/class/drm/card*/device/mem_info_gtt_used`: Vulkan weights and the KV
   cache live in GTT, which per-process RSS doesn't count.
