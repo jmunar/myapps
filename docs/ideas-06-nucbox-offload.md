@@ -97,11 +97,12 @@ he wants the nucbox left alone.
 
 ### Job list (`/voice/`)
 
-The list already polls. A pending `nucbox` job shows its status as
-**"waking nucbox…"** while the worker waits for the boot, then
-**processing**, then **done**. No new database status is needed: the list
-handler reads the in-memory wake state and changes the label of the job the
-worker holds.
+The list already polls. The worker claims a job (status `processing`)
+before it wakes the nucbox, so while it waits for the boot that job shows
+**"waking nucbox…"** instead of **processing**, then **processing**, then
+**done**. No new database status is needed: the wake state in memory carries
+the id of the job being waited for, and the list handler relabels that one
+`processing` row.
 
 ### Job detail and notification
 
@@ -150,8 +151,9 @@ by the whisper service, the command bar and the VoiceToText worker, so it
 belongs in core like `whisper.rs`.
 
 - `is_up(url) -> bool`: a TCP connect to the service's host and port with a
-  300 ms timeout, cached for 15 s in a `static` so a busy page doesn't probe on
-  every request. A TCP connect is what `wake` itself uses to tell if a box is
+  300 ms timeout. Interactive callers and page renders use a 15 s cache in a
+  `static`, so a busy page doesn't probe on every request; `wake_and_wait`
+  always probes fresh. A TCP connect is what `wake` itself uses to tell if a box is
   up. On the LAN, a powered-off host fails fast (no ARP reply) and is caught
   by the timeout.
 - `wake()`: runs `REMOTE_WAKE_COMMAND` (default unset = never wake). Set to
@@ -160,9 +162,13 @@ belongs in core like `whisper.rs`.
   myapps unit's hardening (`NoNewPrivileges`, `ProtectSystem=strict`) allows
   both: the script is world-executable and a UDP broadcast needs no
   privileges.
-- `wake_and_wait(url, timeout) -> bool`: `wake()`, then poll `is_up` every
-  2 s until `timeout` (180 s in code, not a variable, until phase 1 measures
-  the real boot time). It stores the state (`Asleep | Waking | Up`) in a
+- `wake_and_wait(url, job_id, timeout) -> bool`: every 2 s until `timeout`
+  (180 s in code, not a variable, until phase 1 measures the real boot time),
+  run `wake()` and then probe `is_up`, uncached. Sending the packet on every
+  poll matters. `wake` sends nothing while the box still answers SSH, so a
+  nucbox that is halfway through its idle power-off would otherwise never get
+  the packet that brings it back. Magic packets to a running box are
+  harmless. It stores the state (`Asleep | Waking(job_id) | Up`) in a
   `static` that the VoiceToText pages read.
 
 Probing the *service* port, not SSH, matters: the box answers SSH well before
@@ -179,14 +185,24 @@ smaller and saves the odroid an ffmpeg run.
 
 - `whisper::transcribe_remote(url, audio_path)`: streams the file into a
   multipart body (`reqwest` gains its `multipart` and `stream` features; the
-  file is never read whole into the odroid's memory) with a long timeout
-  (2 h). It returns the text or an error.
-- **It doesn't take `WHISPER_SLOT`.** The slot exists to protect the odroid's
-  RAM, and a remote job uses none. So Notes dictation keeps working locally
-  while a long job runs on the nucbox, which is a bonus over today.
-- `transcribe_clip` (interactive): `if is_up(remote) { remote } else { local
-  as today }`. If the remote request fails, it falls back to local once, so a
-  nucbox that disappears mid-request costs a retry, not an error.
+  file is never read whole into the odroid's memory). A worker job gets a
+  long timeout (2 h), and a clip gets a short one (60 s). The client sets TCP
+  keepalive (`tcp_keepalive` 30 s, with reqwest's interval and retry
+  settings), so a nucbox that loses power mid-job is detected within about a
+  minute rather than after the 2 h timeout. It returns the text or an
+  error.
+- **It doesn't take `WHISPER_SLOT`; it takes `REMOTE_WHISPER_SLOT`.**
+  `WHISPER_SLOT` exists to protect the odroid's RAM, and a remote job uses
+  none. But whisper-server runs one inference at a time, so a second
+  process-wide semaphore mirrors it. The worker queues on it; a clip
+  `try_acquire`s it. So Notes dictation keeps working, locally, while a long
+  job runs on the nucbox, instead of waiting behind it (nginx allows a
+  request up to 3600 s).
+- `transcribe_clip` (interactive): if the nucbox is up and
+  `REMOTE_WHISPER_SLOT` is free, it goes remote; otherwise it runs locally as
+  today. If the remote request fails or times out, it falls back to local
+  once, so a nucbox that disappears mid-request costs a retry, not an
+  error.
 
 ### VoiceToText worker
 
@@ -194,9 +210,11 @@ The job loop stays as it is. Only `run_transcription` branches on the model:
 
 ```text
 model == "nucbox":
-    if wake_and_wait(WHISPER_REMOTE_URL, 180 s):
-        text = transcribe_remote(...)          # on error → fall through
-        if ok: model_used = "nucbox"; return
+    repeat at most twice:                      # 2nd try: box was shutting down
+        if wake_and_wait(WHISPER_REMOTE_URL, job.id, 180 s):
+            text = transcribe_remote(...)      # holds REMOTE_WHISPER_SLOT
+            if ok: model_used = "nucbox"; return
+            if error was not a connect error: break
     model_used = default local model; note "nucbox did not wake"
     local path as today (ffmpeg + whisper-cli, holds WHISPER_SLOT)
 local model:
@@ -208,14 +226,19 @@ row always names the machine and model that produced the text. The note in the
 notification comes from the same branch. There's no new column and no
 migration.
 
-A job that fails on the nucbox after it was up (the box was rebooted
-mid-transcription) takes the same fallback. A long recording then runs slowly
+A connect error right after the box looked up usually means the idle timer
+was powering it off, so the worker wakes it once more before giving up. A job
+that fails on the nucbox after it started (the box was rebooted
+mid-transcription, detected by keepalive) takes the local fallback. A long recording then runs slowly
 on the odroid, which is today's behaviour, not a failure.
 
 ### Command bar LLM
 
 `run_inference` gets the same pattern: if `LLAMA_REMOTE_URL` is set and up,
-post there first. On a connection error, post to `LLAMA_SERVER_URL` as today.
+post there first, with a 20 s timeout. On **any** remote failure (connect
+error, timeout, or a non-2xx status: llama-server opens its port before the
+model is loaded and answers 503 until then), post to `LLAMA_SERVER_URL` as
+today, with its existing 120 s timeout.
 The prompt is built for chatml, and the JSON schema constrains the output, so
 the nucbox model must be a chatml model: Qwen2.5-7B-Instruct (Q4_K_M, about
 4.7 GB) is the natural step up from the odroid's 1.5B. The KV-cache prefix
@@ -240,15 +263,22 @@ New things for the nucbox play in `../infra/ansible/playbooks/site.yml`:
    `llama_server` role is binary-download based and aarch64. The nucbox
    already has `/usr/bin/llama-server` from the AUR package, so this is a unit
    file, not a new install.
-3. **Firewall.** Both ports accept the odroid only (`192.168.0.x/32`).
-   whisper-server has no authentication, and audio is private. The cheapest
-   way is the existing `ufw` role, applied to the nucbox with those two
-   rules; llama-server additionally gets `--api-key`, kept in the vault.
+3. **Access: the odroid only.** whisper-server has no authentication, and
+   audio is private. Both units get `IPAddressDeny=any` plus
+   `IPAddressAllow=<odroid IP>` (systemd's per-unit eBPF filter), which
+   needs a DHCP reservation for the odroid. The existing `ufw` role is no
+   fit: it installs with apt (the nucbox is Arch), opens the odroid's own
+   ports, and its default-deny would cut off whatever else Javier serves on
+   his workstation. With the IP filter, an `--api-key` on llama-server adds
+   nothing, so there is none.
 4. **`idle_poweroff` role**, a systemd timer every minute that runs one
    script:
-   - If the box has an established connection on 8082 or 8083, or a logged-in
-     session (`loginctl list-sessions --no-legend` is non-empty), it touches
-     `/run/idle-poweroff.stamp`.
+   - If the box has an established connection on 8082 or 8083, or a session
+     of class `user` (`loginctl list-sessions -o json | jq 'any(.class ==
+     "user")'`), it touches `/run/idle-poweroff.stamp`. Counting any session
+     would never power off: `restic_backup` enables lingering for javier,
+     which keeps a `manager` session open, and a login screen adds a
+     `greeter` one.
    - If that stamp is older than 20 minutes (it is created at boot, so a fresh
      boot always gets 20 minutes),
      `systemctl poweroff --check-inhibitors=yes`.
@@ -273,8 +303,7 @@ also what `.env.example` and the test harness keep.
 | `LLAMA_REMOTE_URL` | `http://192.168.0.93:8083` | llama-server on the nucbox; used first for the command bar when up |
 | `REMOTE_WAKE_COMMAND` | `/usr/local/bin/wake nucbox --no-wait` | Command that sends the wake packet; split on whitespace, no shell. Unset: never wake, only use the nucbox when it happens to be up |
 
-The llama API key adds a fourth variable (`LLAMA_REMOTE_API_KEY`) if phase 1
-keeps it. Per AGENTS.md, each variable lands in the five places at once:
+Per AGENTS.md, each variable lands in the five places at once:
 `.env.example`, `deploy/*.env.example`, the `deploy.sh` template, `cd.yml` (if
 it becomes `DEPLOY_*`) and the table in `docs/deployment.md`.
 
@@ -285,7 +314,10 @@ it becomes `DEPLOY_*`) and the table in `docs/deployment.md`.
 | nucbox not configured | Exactly today |
 | WoL packet lost / firmware forgot WoL / nucbox unplugged | Job waits 180 s, then runs locally; notification says so |
 | nucbox boots but whisper-server is broken | Port never opens → same as above |
-| nucbox powered off mid-job (Javier rebooted it) | Request errors → job runs locally from the start |
+| nucbox powered off mid-job (Javier rebooted it, power cut) | Request errors, or keepalive notices within about a minute → job runs locally from the start |
+| Job starts while the idle timer is powering the nucbox off | Connect error → wake again once → runs on the nucbox after the reboot |
+| Dictation while a long job runs on the nucbox | `REMOTE_WHISPER_SLOT` is taken → clip runs locally, as today |
+| nucbox llama-server still loading its model (503) | Command bar falls back to the odroid |
 | nucbox up but slow because Javier is gaming/compiling | Job is slower than usual; still far faster than the odroid |
 | Interactive call while nucbox is off | Local, as today, plus at most 300 ms of probe once per 15 s |
 | MyApps restarts while waiting for a wake | The job is `processing`, so `requeue_interrupted` puts it back to `pending` at startup, as for any interrupted job |
@@ -334,9 +366,13 @@ timeout goes up and the UI hint says so.
 Each phase ships on its own and is useful without the next one.
 
 1. **Infra: services on the nucbox, by hand first.** `whisper-server` and the
-   7B `llama-server` units, `ufw` rules, then from the odroid:
-   `time (wake nucbox && curl -F file=@clip.m4a http://192.168.0.93:8082/inference)`.
-   Measure boot-to-ready and transcription speed against the odroid. Turn the
+   7B `llama-server` units with their `IPAddressAllow`, then from the odroid:
+   `time (wake nucbox --no-wait; until curl -sf -F file=@clip.m4a
+   http://192.168.0.93:8082/inference; do sleep 2; done)`. That measures
+   packet-to-transcript, not packet-to-SSH, and doesn't give up after
+   `wake`'s 120 s. Measure transcription speed against the odroid too, and
+   confirm two things the design relies on: whisper-server loads its model
+   before it listens, and it serves one request at a time. Turn the
    steps into roles once the numbers justify it.
 2. **MyApps: command bar uses the nucbox LLM when it is up.** `services::nucbox::is_up`,
    `LLAMA_REMOTE_URL`, fallback to local on error. A test with the
@@ -346,7 +382,8 @@ Each phase ships on its own and is useful without the next one.
 3. **MyApps: remote whisper for interactive clips** (`transcribe_remote`,
    `WHISPER_REMOTE_URL`, the `transcribe_clip` branch, reqwest features). A
    test with a stub server checks that the remote path doesn't take
-   `WHISPER_SLOT`.
+   `WHISPER_SLOT`, and that a clip goes local while `REMOTE_WHISPER_SLOT` is
+   held.
 4. **MyApps: voice jobs wake the nucbox** (`REMOTE_WAKE_COMMAND`,
    `wake_and_wait`, the `nucbox` model option, the state line, the
    "waking nucbox…" label and the fallback note). A test uses a fake wake
