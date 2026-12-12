@@ -31,7 +31,7 @@ myapps-test-harness = { path = "crates/myapps-test-harness" }
 
 [package]
 name = "myapps"
-version = "0.30.3"
+version = "0.30.5"
 edition.workspace = true
 
 [features]

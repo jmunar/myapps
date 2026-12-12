@@ -30,3 +30,7 @@ jobs:
 
       - name: Run tests
         run: cargo test
+
+      # scripts/osw and scripts/osw-gateway: nothing else parses them.
+      - name: Check the osw scripts
+        run: python3 scripts/test_osw.py

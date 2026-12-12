@@ -1,0 +1,259 @@
+# OpenShell workspace manifest — one file per repo.
+#
+# Start a sandboxed session with:  osw up <branch>
+# Everything below is read by the repo-agnostic `scripts/osw` launcher.
+# The `policy:` block is extracted, `${...}`-substituted and validated with
+# `openshell policy lint` before the sandbox is created. Never put secrets here.
+
+schema: 1
+
+repo: myapps
+base_branch: main
+
+openshell:
+  min_version: "0.1.12"
+  workspace: default
+
+# Sandbox-side location of the checkout. The image's WORKDIR is /sandbox;
+# `openshell sandbox download` only permits paths under it.
+workspace: /sandbox/repo
+
+image:
+  ref: localhost/myapps-agent:dev
+  context: .openshell
+  dockerfile: agent.Dockerfile
+  # Container engine that builds and inspects the image:
+  #   auto (default) → docker if present, otherwise podman
+  #   docker | podman → that engine only
+  # A Podman gateway needs the image in Podman, usually as
+  # `localhost/myapps-agent:dev`; set `ref` to that and `builder: podman`.
+  builder: podman
+  # Optional cgroup limits. Omit both to give the sandbox the host's full
+  # CPU/RAM. A memory cap is worth considering as an OOM blast radius guard
+  # (for example `memory: 24Gi` on a 32 GiB host); a CPU cap mostly slows a
+  # single-project build down.
+  # memory: 24Gi
+
+agent:
+  # What `osw up` starts: a shell. opencode is installed as an app (`oc`, and
+  # `opencode` as an alias) and started from there like anything else, so the
+  # sandbox shell, git, and `osw check` work without an agent in the way.
+  command: ["bash", "-l"]
+  # Local host ports forwarded to the sandbox's loopback (e.g. the dev server).
+  # Entries are `port` or `bind_host:port[:guest_host:guest_port]`; the guest
+  # side defaults to the sandbox's 127.0.0.1 and the same port number.
+  # Opt-in on purpose: a host port can be held by only one sandbox, so leaving
+  # this empty lets several sessions run at once. `OSW_NO_FORWARD=1` or
+  # `osw up --no-forward` skips the list for one run, and `osw forward
+  # <sandbox>` starts it for a sandbox that is already running. A busy port is
+  # skipped with a warning.
+  forward: []
+  setup:
+    - git config --global user.name "${git_user_name}"
+    - git config --global user.email "${git_user_email}"
+    - mkdir -p data
+  env:
+    BIND_ADDR: 127.0.0.1:3000
+    DATABASE_URL: sqlite://data/myapps.db
+    # sandbox exec does not inherit the image ENV; make the toolchain explicit.
+    RUSTUP_HOME: /usr/local/rustup
+    CARGO_HOME: /home/sandbox/.cargo
+    PATH: /usr/local/cargo/bin:/home/sandbox/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+    # sccache: one daemon per sandbox, sharing one Redis on the host.
+    # `scripts/osw-gateway redis` starts it (AOF on a volume, 2 GB LRU);
+    # `scripts/osw-gateway install-units` brings it back after a reboot.
+    RUSTC_WRAPPER: sccache
+    CARGO_INCREMENTAL: "0"
+    SCCACHE_DIR: /home/sandbox/.cache/sccache
+    SCCACHE_CACHE_SIZE: 5G
+    SCCACHE_SERVER_UDS: /tmp/sccache.sock
+    SCCACHE_REDIS_ENDPOINT: redis://host.openshell.internal:6379
+  # Prefer providers for credentials. `env_from` is the fallback for a quick
+  # trial; values are visible to the agent inside the sandbox.
+  env_from: []
+  # env_from: [OPENROUTER_API_KEY]
+
+# Provider instances created on the host with `openshell provider create`.
+# The provider profiles are imported once (see docs/openshell.md):
+#   my-github  → github profile,     GITHUB_TOKEN, clone + repo-scoped push
+#   my-model   → openrouter profile, OPENROUTER_API_KEY, openrouter.ai
+providers: [my-github, my-model]
+# Provider profiles this manifest's providers are created from, imported once
+# per gateway from `.openshell/providers/`; `osw doctor` checks they are there.
+profiles: [github, openrouter]
+
+# Host + binary used for the model endpoint rule. Change the host to match
+# your OpenCode provider (e.g. api.anthropic.com, openrouter.ai, api.openai.com).
+model:
+  # The imported openrouter profile already contributes openrouter.ai for the
+  # opencode binary; keep the host identical and let the profile own the rule.
+  # A second endpoint for the same host with a different binary list is
+  # rejected at create time.
+  host: openrouter.ai
+  binary: /opt/opencode/bin/opencode
+
+policy:
+  version: 1
+
+  filesystem_policy:
+    include_workdir: true
+    read_only:
+      - /usr
+      - /usr/local
+      # OpenCode 2 is installed under /opt/opencode and reached through
+      # /usr/local/bin/oc; Landlock checks every path component, so without
+      # this entry every `oc` fails with "Permission denied".
+      - /opt
+      - /lib
+      - /lib64
+      # `/etc` is NOT read_only and NOT read_write wholesale: an agent that can
+      # write /etc/profile, /etc/ld.so.preload or a systemd drop-in on a host it
+      # can reach is out of the sandbox. List the files that need reading.
+      - /etc/ssl
+      - /etc/ca-certificates.conf
+      - /etc/resolv.conf
+      - /etc/nsswitch.conf
+      - /etc/passwd
+      - /etc/group
+      - /etc/hosts
+      - /etc/gitconfig
+      - /etc/gitconfig.d
+      - /proc
+      - /var/log
+      - /dev/urandom
+      - /dev/zero
+    read_write:
+      - /sandbox
+      - /home/sandbox
+      - /tmp
+      - /dev/null
+
+  landlock:
+    compatibility: hard_requirement
+
+  process:
+    run_as_user: sandbox
+    run_as_group: sandbox
+
+  network_policies:
+    cargo_registry:
+      name: cargo-registry
+      endpoints:
+        - host: index.crates.io
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-only
+        - host: static.crates.io
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-only
+      binaries:
+        - path: /usr/local/rustup/toolchains/*/bin/cargo
+        - path: /usr/local/cargo/bin/cargo
+
+    github_git:
+      name: github-git
+      endpoints:
+        - host: github.com
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          rules:
+            - allow: { method: GET, path: "/${repo_owner}/${repo_name}.git/info/refs*" }
+            - allow: { method: GET, path: "/${repo_owner}/${repo_name}/info/refs*" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}.git/git-upload-pack" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}/git-upload-pack" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}.git/git-receive-pack" }
+            - allow: { method: POST, path: "/${repo_owner}/${repo_name}/git-receive-pack" }
+      binaries:
+        - path: /usr/bin/git
+        - path: /usr/local/bin/git
+        # git spawns this helper to speak Smart HTTP
+        - path: /usr/lib/git-core/git-remote-https
+        - path: /usr/lib/git-core/git-remote-http
+
+    github_api:
+      name: github-api
+      endpoints:
+        - host: api.github.com
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          rules:
+            - allow: { method: "*", path: "/repos/${repo_owner}/${repo_name}" }
+            - allow: { method: "*", path: "/repos/${repo_owner}/${repo_name}/**" }
+            - allow: { method: GET, path: "/user" }
+      binaries:
+        - path: /usr/bin/gh
+        - path: /usr/local/bin/gh
+
+    npm_registry:
+      name: npm-registry
+      endpoints:
+        - host: registry.npmjs.org
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          # `access: read-only` is GET/HEAD/OPTIONS only, which npm's audit
+          # call is not: it POSTs to /-/npm/v1/security/advisories/bulk, and
+          # any `npm install` runs that audit. Without this the deny is
+          # retried silently and looks like a hang.
+          rules:
+            - allow: { method: GET, path: "**" }
+            - allow: { method: HEAD, path: "**" }
+            - allow: { method: OPTIONS, path: "**" }
+            - allow: { method: POST, path: "/-/npm/v1/security/advisories/bulk" }
+          allow_encoded_slash: true
+      binaries:
+        - path: /usr/bin/node
+        - path: /usr/local/bin/node
+        # OpenCode 2 fetches its own plugins through bun, not npm.
+        - path: /usr/local/bin/bun
+
+    opencode_models:
+      name: opencode-models
+      # The model catalogue opencode fetches at startup, bundled with it (not
+      # a model endpoint, so the model provider profile does not cover it).
+      # Drop this rule if you stop using opencode.
+      endpoints:
+        - host: models.opencode.ai
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-only
+      binaries:
+        - path: /opt/opencode/bin/opencode
+        - path: /usr/bin/oc
+        - path: /usr/local/bin/oc
+        - path: /usr/bin/opencode
+
+    model_api:
+      name: model-api
+      # If your provider profile already contributes this endpoint, the two
+      # rules coexist as long as protocol/enforcement agree. Remove this block
+      # if the gateway rejects it as a conflicting endpoint.
+      endpoints:
+        - host: ${model_host}
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          access: read-write
+      binaries:
+        # `${model_binary}` is /opt/opencode/bin/opencode (see `model:` above),
+        # plus the symlinks `oc`/`opencode` exec through: the policy matches the
+        # kernel-resolved /proc/<pid>/exe, so both ends are listed.
+        - path: ${model_binary}
+        - path: /usr/bin/oc
+        - path: /usr/local/bin/oc
+        - path: /usr/bin/opencode
+
+    sccache_redis:
+      name: sccache-redis
+      endpoints:
+        - host: host.openshell.internal
+          port: 6379
+          protocol: tcp
+      binaries:
+        - path: /usr/local/bin/sccache

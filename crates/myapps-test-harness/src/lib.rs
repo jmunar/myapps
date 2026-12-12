@@ -115,13 +115,24 @@ pub async fn spawn_app_with(apps: Vec<Box<dyn App>>, opts: Options) -> TestApp {
 
     let app = myapps_core::routes::build_router(pool.clone(), app_pools, config, apps);
 
-    // http_transport (over a random local port) is required for WebSocket
+    // An HTTP transport (over a real loopback socket) is required for WebSocket
     // upgrades to flow through axum's WebSocketUpgrade extractor; the default
     // mock transport drops the upgrade state.
+    //
+    // Bind to 127.0.0.2 rather than axum-test's default 127.0.0.1. An OpenShell
+    // sandbox answers a metadata probe on some 127.0.0.1 port through a listener
+    // the sandbox's own socket table does not show; when a test server draws that
+    // port, its requests fail with `tcp connect error: Permission denied`. On
+    // Linux the whole 127.0.0.0/8 block routes to `lo`, so any of these addresses
+    // is an equivalent loopback and the sandbox never touches 127.0.0.2.
+    //
+    // No `expect_success_by_default()`: tests assert the status they expect, and
+    // dozens of them deliberately exercise 4xx responses (validation errors,
+    // unauthenticated requests). A default that panics on any non-2xx turns
+    // those into failures in whichever test thread axum-test happens to poll.
     let server = TestServer::builder()
-        .http_transport()
+        .http_transport_with_ip_port(Some(std::net::Ipv4Addr::new(127, 0, 0, 2).into()), None)
         .save_cookies()
-        .expect_success_by_default()
         .build(app);
 
     TestApp {

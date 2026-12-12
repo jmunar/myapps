@@ -186,6 +186,10 @@ OpenCode commands live in `.opencode/commands/` and the subagent prompt in
   helpers in `crates/myapps-test-harness/`.
 - `/frontend-walkthrough` — drive a real browser over the routes the branch
   touched, for what tests can't see (XSS, broken swaps, console errors, layout).
+- `osw up <branch>` — an OpenShell-sandboxed session for a branch; see
+  [docs/openshell.md](docs/openshell.md). Its self-check is
+  `scripts/test_osw.py` (part of `make check` and CI), because `scripts/osw`
+  and `scripts/osw-gateway` are Python that neither cargo nor clippy parses.
 - `make hooks` — install the repo's git hooks. The pre-push hook audits
   dependencies; CI repeats the audit when the manifests change.
 
@@ -194,4 +198,5 @@ OpenCode commands live in `.opencode/commands/` and the subagent prompt in
 [Requirements](docs/requirements.md) ·
 [Architecture](docs/architecture.md) ·
 [Deployment](docs/deployment.md) ·
-[Worktrees](docs/worktree-workflow.md)
+[Worktrees](docs/worktree-workflow.md) ·
+[OpenShell](docs/openshell.md)

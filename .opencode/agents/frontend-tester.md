@@ -33,14 +33,17 @@ fixture data rather than assuming what it contains.
 
 ## Gotchas
 
-**Redirects are failures.** The server is built with
-`expect_success_by_default()`, so a 303 — every successful POST here — panics
-unless the request says `.expect_failure()`:
+**Every response is returned as-is.** The server has no
+`expect_success_by_default()`, so assert the status you expect. A 303 from a
+successful POST is not a failure:
 
 ```rust
-let r = app.server.post("/login").form(&data).expect_failure().await;
+let r = app.server.post("/login").form(&data).await;
 assert_eq!(r.status_code(), 303);
 ```
+
+`.expect_failure()` remains available for tests that want axum-test to panic on
+a 2xx, but nothing needs it just to pass a redirect or a 4xx.
 
 **`serde_json::json!` cannot express repeated form keys** (`col_name[]`). Send a
 raw body instead, or insert via SQL and test only the rendering:
@@ -49,7 +52,6 @@ raw body instead, or insert via SQL and test only the rendering:
 app.server.post("/forms/form-types/create")
     .content_type("application/x-www-form-urlencoded")
     .bytes("name=Foo&col_name%5B%5D=A&col_type%5B%5D=text".into())
-    .expect_failure()
     .await;
 ```
 
