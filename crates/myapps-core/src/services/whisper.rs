@@ -219,13 +219,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("dictate.webm");
         std::fs::write(&clip, b"not audio").unwrap();
+        // Stands in for a WAV a converted clip would have left.
+        std::fs::write(clip.with_extension("16k.wav"), b"wav").unwrap();
 
         let held = WHISPER_SLOT.acquire().await.unwrap();
         let result = clip_with("/nonexistent/whisper", "model", &clip).await;
         drop(held);
-        let left = clip.exists();
+        let left = (clip.exists(), clip.with_extension("16k.wav").exists());
         std::fs::remove_dir_all(&dir).ok();
         assert!(result.unwrap_err().to_string().contains("busy"));
-        assert!(!left, "the busy clip was left on disk");
+        assert_eq!(left, (false, false), "the clip or its WAV was left on disk");
     }
 }
