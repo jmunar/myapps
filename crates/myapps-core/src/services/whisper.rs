@@ -40,55 +40,56 @@ static WHISPER_SLOT: Semaphore = Semaphore::const_new(1);
 /// Run whisper.cpp CLI on a 16 kHz WAV file, waiting for the slot. Returns the
 /// transcribed text. For the background worker, which has nobody waiting on it.
 pub async fn transcribe(config: &Config, wav_path: &Path, model: &str) -> anyhow::Result<String> {
-    run_whisper(
+    run_queued(
         &config.whisper_cli_path,
         &config.whisper_model_path(model),
         wav_path,
-        true,
     )
     .await
 }
 
 /// Transcribe a clip someone is waiting on (notes dictation, the command-bar
-/// mic): convert it, fail at once with "busy" rather than queue behind a long
-/// voice job, and remove the clip and its WAV whatever happens.
+/// mic): fail at once with "busy" rather than queue behind a long voice job,
+/// checked before converting so a busy slot costs no ffmpeg run, and remove
+/// the clip and its WAV whatever happens.
 pub async fn transcribe_clip(config: &Config, clip: &Path, model: &str) -> anyhow::Result<String> {
-    let result = match convert_to_wav(clip).await {
-        Ok(wav) => transcribe_if_free(config, &wav, model).await,
-        Err(e) => Err(e),
-    };
+    let result = async {
+        let _permit = try_slot()?;
+        let wav = convert_to_wav(clip).await?;
+        run_whisper(
+            &config.whisper_cli_path,
+            &config.whisper_model_path(model),
+            &wav,
+        )
+        .await
+    }
+    .await;
     let _ = tokio::fs::remove_file(clip).await;
     let _ = tokio::fs::remove_file(clip.with_extension("16k.wav")).await;
     result
 }
 
-async fn transcribe_if_free(
-    config: &Config,
-    wav_path: &Path,
-    model: &str,
-) -> anyhow::Result<String> {
-    run_whisper(
-        &config.whisper_cli_path,
-        &config.whisper_model_path(model),
-        wav_path,
-        false,
-    )
-    .await
+fn try_slot() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
+    WHISPER_SLOT
+        .try_acquire()
+        .map_err(|_| anyhow::anyhow!("transcription is busy, try again in a few minutes"))
 }
 
+async fn run_queued(
+    whisper_bin: &str,
+    model_path: &str,
+    wav_path: &Path,
+) -> anyhow::Result<String> {
+    let _permit = WHISPER_SLOT.acquire().await?;
+    run_whisper(whisper_bin, model_path, wav_path).await
+}
+
+/// Run whisper-cli. The caller holds the slot.
 async fn run_whisper(
     whisper_bin: &str,
     model_path: &str,
     wav_path: &Path,
-    wait: bool,
 ) -> anyhow::Result<String> {
-    let _permit = if wait {
-        WHISPER_SLOT.acquire().await?
-    } else {
-        WHISPER_SLOT
-            .try_acquire()
-            .map_err(|_| anyhow::anyhow!("transcription is busy, try again in a few minutes"))?
-    };
     let output = Command::new(whisper_bin)
         .args([
             "-m",
@@ -138,16 +139,16 @@ mod tests {
         let bin = script.to_string_lossy();
         let wav = dir.join("in.wav");
         let (a, b) = tokio::join!(
-            run_whisper(&bin, "model", &wav, true),
-            run_whisper(&bin, "model", &wav, true)
+            run_queued(&bin, "model", &wav),
+            run_queued(&bin, "model", &wav)
         );
         assert_eq!(a.unwrap(), "ok");
         assert_eq!(b.unwrap(), "ok");
 
         // An interactive caller is turned away while a run holds the slot.
-        let (held, busy) = tokio::join!(run_whisper(&bin, "model", &wav, true), async {
+        let (held, busy) = tokio::join!(run_queued(&bin, "model", &wav), async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            run_whisper(&bin, "model", &wav, false).await
+            try_slot().map(drop)
         });
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(held.unwrap(), "ok");
