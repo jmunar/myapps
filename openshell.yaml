@@ -22,6 +22,12 @@ image:
   ref: myapps-agent:dev
   context: .openshell
   dockerfile: agent.Dockerfile
+  # Container engine that builds and inspects the image:
+  #   auto (default) → docker if present, otherwise podman
+  #   docker | podman → that engine only
+  # A Podman gateway needs the image in Podman, usually as
+  # `localhost/myapps-agent:dev`; set `ref` to that and `builder: podman`.
+  builder: auto
   # Optional cgroup limits. Omit both to give the sandbox the host's full
   # CPU/RAM. A memory cap is still worth considering as an OOM blast radius
   # guard; a CPU cap mostly slows a single-project build down.
@@ -30,9 +36,12 @@ image:
 
 agent:
   command: ["opencode"]
-  # Local ports to forward from the sandbox (e.g. the dev server).
-  # Comment this out if the port is already bound on the host.
-  forward: [3000]
+  # Local host ports forwarded to the sandbox's loopback (e.g. the dev server).
+  # Opt-in on purpose: a host port can be held by only one sandbox, so leaving
+  # this empty lets several sessions run at once. `osw up --no-forward` skips
+  # the list for one run, and `osw forward <sandbox>` starts it for a sandbox
+  # that is already running. A busy port is skipped with a warning.
+  forward: []
   setup:
     - git config --global user.name "${git_user_name}"
     - git config --global user.email "${git_user_email}"

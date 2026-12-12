@@ -8,6 +8,7 @@ Usage:
     osw up [branch]        Create/attach the sandbox for <branch> and run the agent
     osw down [branch]      Verify work is pushed, then delete the sandbox
     osw export [branch]    Download a patch + bundle from the sandbox
+    osw forward [sandbox]   Start agent.forward ports for a sandbox already running
     osw shell [branch]     Extra shell inside the sandbox
     osw check [branch]     Run `make check` inside the sandbox
     osw logs [branch]      Follow sandbox logs
@@ -27,6 +28,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -39,6 +41,15 @@ CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "os
 
 DRY = False
 OPENSHELL = os.environ.get("OSW_OPENSHELL", "openshell")
+# OpenShell configuration the exec needs to reach the same gateway as the CLI.
+OPENSHELL_ENV = (
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "OPENSHELL_GATEWAY",
+    "OPENSHELL_GATEWAY_ENDPOINT",
+    "OPENSHELL_LOCAL_TLS_DIR",
+    "OPENSHELL_WORKSPACE",
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -65,6 +76,7 @@ def run(
     check: bool = True,
     capture: bool = False,
     timeout: int | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     argv = [str(a) for a in argv]
     # Dry-run fakes mutations, but still executes read-only captures so the
@@ -75,7 +87,9 @@ def run(
     if DRY:
         print("# " + " ".join(shlex.quote(a) for a in argv))
     try:
-        p = subprocess.run(argv, text=True, capture_output=capture, timeout=timeout)
+        p = subprocess.run(
+            argv, text=True, capture_output=capture, timeout=timeout, env=env
+        )
     except FileNotFoundError:
         die(f"command not found: {argv[0]}")
     except subprocess.TimeoutExpired:
@@ -108,6 +122,7 @@ def exec_in(
     no_login: bool = True,
     check: bool = True,
     capture: bool = False,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess:
     argv: list[object] = ["sandbox", "exec", "-n", name]
     if tty:
@@ -117,7 +132,14 @@ def exec_in(
     if workdir:
         argv += ["--workdir", workdir]
     argv += ["--", *cmd]
-    return osw(*argv, check=check, capture=capture)
+    # `sandbox exec` passes the CLI's environment into the sandbox. Hand it
+    # only the OpenShell-side config: the CLI needs XDG_CONFIG_HOME to find the
+    # selected gateway (without it every exec fails and `wait_ready` retries
+    # until it times out), and the rest keeps a future exec pointed at the same
+    # gateway and workspace. The host's own environment stays out; the image's
+    # ENV already provides the toolchain (PATH, RUSTUP_HOME, CARGO_HOME).
+    env = {key: os.environ[key] for key in OPENSHELL_ENV if key in os.environ}
+    return osw(*argv, check=check, capture=capture, env=env)
 
 
 # --------------------------------------------------------------------------- #
@@ -305,9 +327,12 @@ def sandbox_annotation(sb: dict, key: str) -> str | None:
 def wait_ready(name: str, timeout: int = 300) -> None:
     if DRY:
         return
+    # A freshly created container can take a few seconds to accept the gRPC
+    # exec, and a failed exec right after create can be slow rather than
+    # instant, so give 300s before giving up on a slow boot.
     deadline = time.time() + timeout
     while time.time() < deadline:
-        p = exec_in(name, ["true"], check=False, capture=True)
+        p = exec_in(name, ["true"], check=False, capture=True, timeout=30)
         if p.returncode == 0:
             return
         time.sleep(2)
@@ -332,13 +357,267 @@ def ensure_openshell() -> None:
         )
 
 
+def port_busy(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, port))
+        except OSError:
+            return True
+    return False
+
+
+def forward_bind(port: int) -> tuple[str, int]:
+    """Split `[bind_address:]port` into (bind address, port)."""
+    if ":" in str(port):
+        host, _, number = str(port).partition(":")
+        return host, int(number)
+    return "127.0.0.1", int(port)
+
+
+def port_owner(port: int, host: str = "127.0.0.1") -> str | None:
+    """The sandbox whose ssh forward holds `port`, if it belongs to OpenShell.
+
+    `openshell forward list` records forwards started by the current process as
+    `alive`, but a `-d` forward from an earlier `osw` is listed, says nothing
+    about whether it runs, and may even be stale. If the host port is bound,
+    inspect the process holding it: OpenShell forwards carry the sandbox id in
+    the `OPENSHELL_FORWARD_SANDBOX_ID=…` environment of their ssh process.
+    """
+    if DRY:
+        return None
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, port))
+            return None
+        except OSError:
+            pass
+    p = run(["ss", "-ltnpH", f"sport = :{port}"], check=False, capture=True)
+    match = re.search(r"pid=(\d+)", p.stdout or "")
+    if not match:
+        return None
+    try:
+        argv = Path(f"/proc/{match.group(1)}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    marker = "OPENSHELL_FORWARD_SANDBOX_ID="
+    for arg in argv:
+        text = arg.decode(errors="replace")
+        if marker in text:
+            return text.split(marker, 1)[1]
+    return None
+
+
+def forward_owner(port: int, host: str = "127.0.0.1") -> tuple[bool, str | None]:
+    """Whether `port` is held, and whether OpenShell holds it.
+
+    OpenShell names the sandbox id (not the name) in the forward process, so
+    the owner is opaque: any OpenShell holder other than the one we asked for
+    is a different sandbox we must not disturb.
+    """
+    owner = port_owner(port, host)
+    if owner:
+        return True, owner
+    return port_busy(port, host), None
+
+
+def gateway_metadata(workspace: str) -> tuple[str, Path, Path]:
+    """The active gateway's name and mTLS key/cert paths.
+
+    These are what `openshell sandbox connect` uses for its own ssh, so the
+    tunnel can be opened the same way without asking the CLI (which has no
+    non-interactive command to print its ssh config).
+    """
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    root = config_home / "openshell"
+    gateway = os.environ.get("OPENSHELL_GATEWAY")
+    if not gateway:
+        active = root / "active_gateway"
+        gateway = active.read_text().strip() if active.is_file() else "default"
+    mtls = root / "gateways" / gateway / "mtls"
+    return gateway, mtls / "tls.key", mtls / "tls.crt"
+
+
+def tunnel_pid(name: str, host: str, port: int) -> int | None:
+    """The pid of the tunnel `osw` opened for `name` on `host:port`, if alive."""
+    record = CACHE_DIR / slugify(name, 40) / "forwards.json"
+    try:
+        pids = json.loads(record.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    pid = pids.get(f"{host}:{port}")
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes() if pid else b""
+    except (OSError, TypeError):
+        return None
+    if f"-L\0{host}:{port}:".encode() not in argv:
+        return None
+    return pid
+
+
+def remember_tunnel(name: str, host: str, port: int, pid: int) -> None:
+    record = CACHE_DIR / slugify(name, 40) / "forwards.json"
+    try:
+        pids = json.loads(record.read_text())
+    except (OSError, json.JSONDecodeError):
+        pids = {}
+    pids[f"{host}:{port}"] = pid
+    record.write_text(json.dumps(pids, indent=2) + "\n")
+
+
+def start_forwards(name: str, ports: list[str]) -> set[int]:
+    """Forward `ports` for `name`, skipping ones another sandbox already holds.
+
+    `openshell sandbox create --forward` hard-fails when the host port is
+    taken, so forwarding happens after create. A port held by another sandbox,
+    or by an unrelated host process, is skipped with a warning instead of
+    failing the run. A port this sandbox already forwards is left alone.
+    Returns the ports that end up forwarded.
+    """
+    started: set[int] = set()
+    workspace = os.environ.get("OPENSHELL_WORKSPACE") or "default"
+    for entry in ports:
+        host, port = forward_bind(entry)
+        if DRY:
+            print(f"# ssh -N -L {host}:{port}:127.0.0.1:{port} <{name}>")
+            started.add(port)
+            continue
+        if tunnel_pid(name, host, port) is not None:
+            say(f"{host}:{port} is already forwarded by {name}")
+            started.add(port)
+            continue
+        held, _owner = forward_owner(port, host)
+        if held:
+            warn(f"port {port} is held on the host; skipping `agent.forward: {entry}`")
+            continue
+        pid = forward_tunnel(name, workspace, host, port)
+        if pid is not None:
+            remember_tunnel(name, host, port, pid)
+            started.add(port)
+    return started
+
+
+def forward_tunnel(name: str, workspace: str, host: str, port: int) -> int | None:
+    """Open the tunnel `openshell forward start -d` would, returning its pid.
+
+    The CLI's own bookkeeping records a (sandbox, port) pair before it binds;
+    one that later dies stays listed and makes every later `forward start` for
+    it hang, and `forward stop` cannot clear a process that is already gone.
+    The tunnel itself is an ssh-over-stdio session through the CLI's
+    `ssh-proxy`, authenticated with the gateway's client certificate, so open
+    it directly and keep it out of `forward list`.
+    """
+    gateway, key, cert = gateway_metadata(workspace)
+    if not (key.is_file() and cert.is_file()):
+        warn(f"no gateway credentials under {key.parent}; run `openshell gateway add`")
+        return None
+    host_alias = f"openshell-{name}.{workspace}"
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    known_hosts = config_home / "openshell" / "known_hosts" / gateway / host_alias
+    ssh_dir = CACHE_DIR / slugify(name, 40)
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    config = ssh_dir / "ssh_config"
+    proxy = " ".join(
+        shlex.quote(a)
+        for a in [
+            OPENSHELL,
+            "ssh-proxy",
+            "--name",
+            name,
+            "--known-hosts",
+            str(known_hosts),
+        ]
+    )
+    config.write_text(
+        "\n".join(
+            [
+                "Host sandbox",
+                f"  HostName {host_alias}",
+                "  User sandbox",
+                f"  IdentityFile {key}",
+                f"  CertificateFile {cert}",
+                f"  UserKnownHostsFile {known_hosts}",
+                "  GlobalKnownHostsFile /dev/null",
+                f"  HostKeyAlias {host_alias}",
+                "  StrictHostKeyChecking yes",
+                f"  ProxyCommand {proxy}",
+            ]
+        )
+        + "\n"
+    )
+    argv: list[str] = [
+        "ssh",
+        "-F",
+        str(config),
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-L",
+        f"{host}:{port}:127.0.0.1:{port}",
+        "sandbox",
+    ]
+    log = ssh_dir / "forward.log"
+    say(f"forwarding {host}:{port} → {name}")
+    with log.open("w") as err:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=err, stderr=err)
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        lines_out = log.read_text().strip().splitlines()
+        warn(
+            f"forwarding {host}:{port} for {name} failed"
+            + (f": {lines_out[-1]}" if lines_out else "")
+        )
+        return None
+    log.unlink(missing_ok=True)
+    return proc.pid
+
+
+def container_builder(image: dict) -> str:
+    """The container engine that builds and inspects the agent image.
+
+    `image.builder` is `auto` (default), `docker` or `podman`. `auto` picks
+    the first engine on `PATH` that answers `image ls`, because a local
+    OpenShell gateway defaults to the Docker driver; a Docker binary that is
+    installed but not running falls through to Podman. An explicit value is
+    honoured even when the binary is missing, so the error names the real
+    problem instead of silently building with the other engine.
+    """
+    requested = str(image.get("builder") or "auto").strip().lower()
+    if requested not in ("auto", "docker", "podman"):
+        die(
+            f"{MANIFEST_NAME}: image.builder must be auto, docker or podman "
+            f"(got {requested!r})"
+        )
+    if requested != "auto":
+        return requested
+    for engine in ("docker", "podman"):
+        if shutil.which(engine) and run(
+            [engine, "image", "ls"], check=False, capture=True
+        ).returncode == 0:
+            return engine
+    die(
+        "no working container engine found to build the agent image. Start "
+        "Docker, or install Podman and set `image.builder: podman` and a "
+        "`localhost/…` image.ref in " + MANIFEST_NAME
+    )
+
+
 def ensure_image(root: Path, manifest: dict, *, rebuild: bool) -> str:
     image = manifest.get("image") or {}
     ref = str(image.get("ref") or die(f"{MANIFEST_NAME}: image.ref is required"))
     if DRY:
         return ref
 
-    p = run(["docker", "image", "inspect", ref], check=False, capture=True)
+    builder = container_builder(image)
+    if shutil.which(builder) is None:
+        die(f"image.builder is {builder}, but `{builder}` is not on PATH")
+
+    p = run([builder, "image", "inspect", ref], check=False, capture=True)
     if p.returncode == 0 and not rebuild:
         return ref
 
@@ -346,10 +625,8 @@ def ensure_image(root: Path, manifest: dict, *, rebuild: bool) -> str:
     context = root / str(image.get("context", ".openshell"))
     if not dockerfile.exists():
         die(f"image Dockerfile not found: {dockerfile}")
-    if shutil.which("docker") is None:
-        die("docker is required to build the agent image")
-    say(f"building agent image {ref}...")
-    run(["docker", "build", "-t", ref, "-f", dockerfile, context])
+    say(f"building agent image {ref} with {builder}...")
+    run([builder, "build", "-t", ref, "-f", dockerfile, context])
     return ref
 
 
@@ -449,6 +726,16 @@ def attach(manifest: dict, ctx: dict, name: str) -> int:
 # --------------------------------------------------------------------------- #
 
 
+def forward_ports(manifest: dict) -> list[str]:
+    """`agent.forward` entries (`port` or `bind_address:port`), or none.
+
+    `OSW_NO_FORWARD=1` disables forwarding for the shell, like `--no-forward`.
+    """
+    if os.environ.get("OSW_NO_FORWARD"):
+        return []
+    return [str(p) for p in (manifest.get("agent") or {}).get("forward") or []]
+
+
 def cmd_up(args) -> int:
     root = repo_root()
     manifest = load_manifest(root)
@@ -460,6 +747,10 @@ def cmd_up(args) -> int:
     policy = generate_policy(root, manifest, ctx)
     say(f"policy: {policy}")
 
+    ports = [] if args.no_forward else forward_ports(manifest)
+    if args.no_forward:
+        say("port forwarding disabled for this run (--no-forward)")
+
     existing = get_sandbox(name)
     if existing and not args.recreate:
         recorded = sandbox_annotation(existing, "manifest")
@@ -469,6 +760,7 @@ def cmd_up(args) -> int:
                 "and process changes need `osw up --recreate`"
             )
         start_if_needed(name)
+        start_forwards(name, ports)
         if args.no_attach:
             say(f"sandbox {name} is ready; attach with `osw up {ctx['branch']}`")
             return 0
@@ -525,8 +817,8 @@ def cmd_up(args) -> int:
     ]
     for provider in providers:
         argv += ["--provider", provider]
-    for port in (manifest.get("agent") or {}).get("forward") or []:
-        argv += ["--forward", str(port)]
+    # Forwarding happens after create (`start_forwards`) so a busy host port
+    # degrades to a warning instead of failing the whole create.
     for key, value in env.items():
         argv += ["--env", f"{key}={value}"]
     for key in env_from:
@@ -539,6 +831,7 @@ def cmd_up(args) -> int:
     pre_setup(name)
     seed_repo(root, ctx, name)
     post_setup(manifest, ctx, name)
+    start_forwards(name, ports)
     if args.no_attach:
         say(f"sandbox {name} is ready; attach with `osw up {ctx['branch']}`")
         return 0
@@ -661,6 +954,19 @@ def cmd_check(args) -> int:
     ).returncode
 
 
+def cmd_forward(args) -> int:
+    if get_sandbox(args.sandbox) is None:
+        die(f"no sandbox named {args.sandbox}")
+
+    ports = [] if args.no_forward else forward_ports(load_manifest(repo_root()))
+    if not ports:
+        say("no ports to forward (set `agent.forward` in the manifest)")
+        return 0
+    start_if_needed(args.sandbox)
+    start_forwards(args.sandbox, ports)
+    return 0
+
+
 def cmd_logs(args) -> int:
     root = repo_root()
     manifest = load_manifest(root)
@@ -753,11 +1059,20 @@ def cmd_doctor(args) -> int:
     ref = str(image.get("ref", ""))
     if not ref:
         problems.append("image.ref is missing")
-    elif shutil.which("docker") is None:
-        warnings.append("docker not found; cannot build/inspect the image")
     else:
-        p = run(["docker", "image", "inspect", ref], check=False, capture=True)
-        print(f"  {ref}: {'present' if p.returncode == 0 else 'missing (osw up will build it)'}")
+        try:
+            builder = container_builder(image)
+        except SystemExit:
+            problems.append("no container engine for image.ref (see image.builder)")
+            builder = None
+        if builder is not None:
+            print(f"  builder: {builder}")
+            if shutil.which(builder) is None:
+                problems.append(f"{builder} not found; cannot build/inspect the image")
+            else:
+                p = run([builder, "image", "inspect", ref], check=False, capture=True)
+                present = "present" if p.returncode == 0 else "missing (osw up will build it)"
+                print(f"  {ref}: {present}")
 
     say("Gateway")
     p = osw("status", "-o", "json", check=False, capture=True, timeout=20)
@@ -839,6 +1154,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--recreate", action="store_true")
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--no-attach", action="store_true", help="create/seed, then return")
+    p.add_argument(
+        "--no-forward", action="store_true", help="do not forward `agent.forward` ports"
+    )
     p.add_argument("--force", action="store_true", help="with --recreate, skip checks")
     p.set_defaults(func=cmd_up)
 
@@ -850,6 +1168,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("export", help="download a patch and bundle from the sandbox")
     p.add_argument("branch", nargs="?")
     p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("forward", help="start agent.forward ports for a running sandbox")
+    p.add_argument("sandbox", help="sandbox name, as listed by `osw ls`")
+    p.add_argument("--no-forward", action="store_true", help="no-op; for symmetry")
+    p.set_defaults(func=cmd_forward)
 
     p = sub.add_parser("shell", help="extra shell inside the sandbox")
     p.add_argument("branch", nargs="?")

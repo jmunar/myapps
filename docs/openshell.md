@@ -45,7 +45,10 @@ openshell sandbox connect <name> --editor vscode
 1. OpenShell installed with a local gateway. The Docker (or rootless Podman)
    driver is the right fit: the VM driver's rootfs is memory-backed, which is a
    poor match for Rust `target/` directories.
-2. Docker available to build the agent image.
+2. A container engine to build the agent image: Docker, or Podman. `osw` uses
+   Docker when it is on `PATH`, otherwise Podman; set `image.builder` and a
+   `localhost/…` `image.ref` to pin one (see [CPU and memory](#cpu-and-memory)
+   and the `image.*` keys in [the manifest](#the-manifest)).
 3. Provider instances for the model and GitHub. Providers keep the real
    credential outside the sandbox; the agent sees an opaque placeholder.
 
@@ -157,9 +160,10 @@ changed, it warns: filesystem, process and Landlock changes need a recreate
 
 | Command | What it does |
 | --- | --- |
-| `osw up [branch]` | Create/attach and run the agent (`--recreate`, `--rebuild`) |
+| `osw up [branch]` | Create/attach and run the agent (`--recreate`, `--rebuild`, `--no-forward`) |
 | `osw down [branch]` | Refuse dirty/unpushed, then delete the sandbox |
 | `osw export [branch]` | Download `.osw-export/worktree.patch` + `repo.bundle` to `~/osw-exports/` |
+| `osw forward <sandbox>` | Start `agent.forward` ports for a sandbox that is already running |
 | `osw shell [branch]` | Extra `bash -l` in the sandbox |
 | `osw check [branch]` | Run `make check` inside the sandbox |
 | `osw logs [branch]` | Sandbox logs (`--tail`, `--since 10m`) |
@@ -178,10 +182,11 @@ every mutation without running it; `--openshell PATH` selects a CLI binary.
 | `openshell.min_version` | Rejected by `doctor` if the CLI is older |
 | `workspace` | Checkout path inside the sandbox (`/sandbox/repo`) |
 | `image.ref/context/dockerfile` | Workload image and build context |
+| `image.builder` | `auto` (Docker if present, else Podman), `docker` or `podman` |
 | `image.cpu/memory` | Optional cgroup limits; omitted = host's full CPU/RAM |
 | `agent.command` | The agent process (`["opencode"]`) |
 | `agent.setup` | Commands run after clone, inside the sandbox |
-| `agent.forward` | Local ports forwarded from the sandbox |
+| `agent.forward` | Host ports forwarded to the sandbox; empty by default (see [Port forwarding](#port-forwarding)) |
 | `agent.env` | Non-secret environment |
 | `agent.env_from` | Host env vars to copy in (fallback; prefer providers) |
 | `providers` | Provider instances attached at create time |
@@ -212,6 +217,43 @@ never reads them from the agent's environment; they live committed in the
 manifest where they can be reviewed. The network allowlist is the part you will
 edit: Cargo registry, GitHub clone/push/API scoped to `${repo_owner}/${repo_name}`,
 npm, and the model host. Everything else is denied by default.
+
+### Image builder
+
+`image.builder` selects the container engine that builds and inspects the agent
+image. `auto` (the default) uses Docker when it is on `PATH`, otherwise Podman,
+because a local OpenShell gateway defaults to the Docker driver; for a Docker
+gateway, building with Podman means the daemon cannot see the image. On a Podman
+gateway set `builder: podman` and name the image so Podman does not qualify it,
+for example `localhost/myapps-agent:dev`; a bare `myapps-agent:dev` becomes
+`docker.io/library/myapps-agent:dev`, which is not what the gateway looks up.
+`osw doctor` prints the selected builder and where the image was found.
+
+### Port forwarding
+
+`agent.forward` lists host ports to forward into the sandbox's loopback, for the
+dev server (`BIND_ADDR` is `127.0.0.1:3000` in `agent.env`). It is **empty by
+default** on purpose: a host port can be held by only one sandbox, so a
+non-empty list makes the second concurrent session start without a forward.
+Set it to `[3000]` when you want to reach the dev server from the host.
+
+`osw` forwards after create, not through `sandbox create --forward`, which hard
+fails on a busy port. A port already held by another sandbox, or by an
+unrelated process on the host, is skipped with a warning, so a second `osw up`
+succeeds instead of failing. A port this sandbox already forwards is left
+alone. `osw up --no-forward` skips the list for one run (and `OSW_NO_FORWARD=1`
+for the whole shell), while `osw forward <sandbox>` starts it for a sandbox that
+is already running.
+
+The tunnel is ssh over the gateway's client certificate, opened through
+`openshell ssh-proxy` — the same path `openshell forward start` uses — but not
+through that command. `openshell forward start` records the (sandbox, port)
+pair in `forward list` *before* it binds; if the tunnel later dies (sandbox
+restart, port taken over), the entry stays and every later `forward start` for
+that pair **hangs**, and `forward stop` cannot clear it because its process is
+gone. `osw` therefore keeps its own record in `~/.cache/osw/<repo>/<sandbox>/`
+and leaves `forward list` untouched; `openshell forward list` will not show
+osw-opened forwards.
 
 ## Security invariants
 
@@ -328,34 +370,48 @@ export OSW_OPENSHELL=/tmp/opencode/oshell/bin/openshell
 When done, delete the sandboxes, `docker rm -f osw-gateway sccache-redis`, and
 remove `/tmp/opencode/{oshell,openshell-gw,openshell-config,openshell-data}`.
 
-### 1. Fix concurrent port forwarding (blocker)
+### 1. Fix concurrent port forwarding (blocker) — done
 
-`osw up` always passes `agent.forward` (`[3000]`). A second sandbox fails
-because host port 3000 is already forwarded. This is why two sandboxes exist
-after the interrupted run: B was created before the forward failed.
+`openshell sandbox create --forward` hard-fails when the host port is taken, and
+`osw up` always passed `agent.forward` (`[3000]`). Forwarding now happens after
+create, in `start_forwards()`: a port already forwarded for another sandbox, or
+already bound on the host, is skipped with a warning instead of failing the run.
+`agent.forward` is empty in the default manifest (opt-in), which keeps sessions
+independent by default; `osw up --no-forward` and `OSW_NO_FORWARD=1` skip the
+list for one run, and `osw forward <sandbox>` starts it for a sandbox that is
+already running.
 
-Actions in `scripts/osw`:
+Two traps were found while testing, both from `openshell forward start`:
 
-- add `osw up --no-forward`; and/or
-- probe the port in Python and skip it with a warning instead of failing; and/or
-- remove `agent.forward` from the default manifest and make it opt-in.
+- It records the (sandbox, port) pair in `forward list` before binding. After
+  its tunnel dies, the entry stays and **every later `forward start` for that
+  pair hangs**; `forward stop` cannot clear it because the process is gone. This
+  is what made `osw up` hang for minutes even after the port was free. `osw` now
+  opens the ssh tunnel itself (through `openshell ssh-proxy`, the same path the
+  CLI uses) and keeps its own pid record under `~/.cache/osw/<repo>/<sandbox>/`.
+- `alive` in `forward list` is unreliable, so ownership is decided by which
+  process holds the socket (`ss -ltnp`), not by the listing.
 
-Test: two `osw up --no-attach` in a row; both succeed; `openshell forward list`
-shows one live forward or none, and no create failure.
+Tested with the throwaway gateway (rebuilt from the recipe above):
 
-### 2. Podman image builder (blocker for Podman)
+- two sandboxes, `forward: [3000]`: B takes 3000; A starts with a warning and no
+  forward; a second `osw up B` says "already forwarded".
+- a foreign listener on 3001: skipped with a warning, no hang.
+- traffic: `python3 -m http.server` inside the sandbox, `curl
+  http://127.0.0.1:3006/` from the host → 200.
 
-`ensure_image()` hardcodes `docker build` and `docker image inspect`. A Podman
-gateway needs the image in Podman, usually as `localhost/myapps-agent:dev`.
+### 2. Podman image builder (blocker for Podman) — done, untested on Podman
 
-Add `image.builder: auto|docker|podman` (default `auto`: use `docker` if
-present, otherwise `podman`) and use the selected CLI in `ensure_image`.
-Update the manifest docs and the "Docker available" prerequisite to mention
-Podman.
+`ensure_image()` and the `doctor` image check go through
+`container_builder()`, which honours `image.builder` (`auto` | `docker` |
+`podman`; `auto` picks Docker if on `PATH`, else Podman). The manifest, the
+"Prerequisites" section and the new "Image builder" section document it, and
+`doctor` prints the selected builder and whether the image is present.
 
-Test: gateway with `compute_driver = "podman"`, rootless socket enabled,
-`image.ref: localhost/myapps-agent:dev`, then `osw up --no-attach`. Confirm the
-supervisor reaches `host.openshell.internal:6379` under Podman too.
+Still to verify on a real Podman gateway: `compute_driver = "podman"`, rootless
+socket enabled, `image.ref: localhost/myapps-agent:dev`, `builder: podman`,
+`osw up --no-attach`, and the supervisor reaching `host.openshell.internal:6379`
+under Podman.
 
 ### 3. Chase `delete_manual_account` (blocker for a green `make check`)
 
@@ -380,15 +436,31 @@ Known facts:
 - Raising `ulimit -n` to 65535 did not help. The sandbox starts with soft
   `1024` and hard `524288`; this is not the cause.
 - It is not a policy denial: other POSTs and the same route in isolation work.
+- The trial sandbox container was committed to an image and its exact
+  `/sandbox/repo` (with the same build) run without the sandbox isolation:
+  **228/228 passed**. So it is not the code, not the harness transport and not
+  test order; something in the sandbox's execution environment changes the
+  routing of that one request.
+- A likely mechanism: axum only answers 405 when the matched route accepts no
+  POST. `/accounts/{id}/delete` is registered twice, once as a POST route and
+  once through the generic `/accounts/manual/{id}/{action}` POST route; if in
+  the sandbox only the path resolves to the manual route, the symptom is a 405.
 
-Next moves: temporarily print the response status, headers (especially
-`Allow`), body and the `id` in that test, then run the full binary with
-`--nocapture`. The harness uses a real TCP server (`http_transport`), so a
-405 from a stale/other `TestServer` is a plausible lead. If so, bisect the
-preceding modules (`labels` runs immediately before `manual_accounts` in serial
-order), then compare host vs sandbox env. Do not change product code until the
-response is understood; if it is `http_transport` flakiness, fixing the harness
-(not the route) is the likely resolution.
+Next move: add a temporary layer in `spawn_app` that logs the matched route
+template (`MatchedPath`) and response status per request, and run the
+`manual_accounts` tests inside a real sandbox to see which route matched. Do not
+change product code until the response is understood; if it is the harness,
+fixing the harness (not the route) is the likely resolution.
+
+### 3a. `osw` must forward `XDG_CONFIG_HOME` into `sandbox exec` (fixed)
+
+`exec_in()` builds the exec environment from scratch (to keep the host env out
+of the sandbox). It dropped `XDG_CONFIG_HOME`, so the CLI could not find the
+selected gateway: every exec failed, and `wait_ready` retried until its timeout.
+That is what made `osw up` hang. `exec_in` now also passes the OpenShell-side
+variables (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `OPENSHELL_GATEWAY*`,
+`OPENSHELL_LOCAL_TLS_DIR`, `OPENSHELL_WORKSPACE`). `wait_ready` also bounds each
+probe with a 30s timeout so a hung exec fails fast instead of eating the budget.
 
 ### 4. Make `up` resumable
 
