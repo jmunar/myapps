@@ -113,15 +113,16 @@ class Forwarding(unittest.TestCase):
 
 class Branch(unittest.TestCase):
     def test_check_and_shell_accept_the_base_branch_they_are_on(self):
+        # Stub the checkout: CI runs a detached HEAD on the PR merge commit, so
+        # the real `current_branch` would die before anything is tested.
         manifest = {"base_branch": "main"}
         root = osw.repo_root()
-        branch = osw.current_branch(root)
-        try:
+        self.addCleanup(setattr, osw, "current_branch", osw.current_branch)
+        for branch in ("main", "feat-x"):
+            osw.current_branch = lambda r, b=branch: b
             self.assertEqual(
                 osw.resolve_branch(root, manifest, None, allow_base=True), branch
             )
-        finally:
-            pass
 
 
 class CheckEnv(unittest.TestCase):
