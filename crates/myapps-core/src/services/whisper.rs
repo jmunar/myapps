@@ -33,16 +33,35 @@ pub async fn convert_to_wav(input: &Path) -> anyhow::Result<std::path::PathBuf> 
 }
 
 /// One whisper-cli at a time, process-wide: each holds a model in RAM and
-/// the server shares 4 GB with llama.cpp. Callers (voice worker, notes
-/// dictation, command bar) queue here instead.
+/// the server shares 4 GB with llama.cpp. The voice worker queues for it;
+/// the interactive callers (notes dictation, command bar) do not.
 static WHISPER_SLOT: Semaphore = Semaphore::const_new(1);
 
-/// Run whisper.cpp CLI on a 16 kHz WAV file. Returns the transcribed text.
+/// Run whisper.cpp CLI on a 16 kHz WAV file, waiting for the slot. Returns the
+/// transcribed text. For the background worker, which has nobody waiting on it.
 pub async fn transcribe(config: &Config, wav_path: &Path, model: &str) -> anyhow::Result<String> {
     run_whisper(
         &config.whisper_cli_path,
         &config.whisper_model_path(model),
         wav_path,
+        true,
+    )
+    .await
+}
+
+/// Like [`transcribe`], but fails at once when whisper is already running
+/// (e.g. a long voice job) instead of leaving a person waiting on a phone for
+/// minutes.
+pub async fn transcribe_if_free(
+    config: &Config,
+    wav_path: &Path,
+    model: &str,
+) -> anyhow::Result<String> {
+    run_whisper(
+        &config.whisper_cli_path,
+        &config.whisper_model_path(model),
+        wav_path,
+        false,
     )
     .await
 }
@@ -51,8 +70,15 @@ async fn run_whisper(
     whisper_bin: &str,
     model_path: &str,
     wav_path: &Path,
+    wait: bool,
 ) -> anyhow::Result<String> {
-    let _permit = WHISPER_SLOT.acquire().await?;
+    let _permit = if wait {
+        WHISPER_SLOT.acquire().await?
+    } else {
+        WHISPER_SLOT
+            .try_acquire()
+            .map_err(|_| anyhow::anyhow!("transcription is busy, try again in a few minutes"))?
+    };
     let output = Command::new(whisper_bin)
         .args([
             "-m",
@@ -102,11 +128,19 @@ mod tests {
         let bin = script.to_string_lossy();
         let wav = dir.join("in.wav");
         let (a, b) = tokio::join!(
-            run_whisper(&bin, "model", &wav),
-            run_whisper(&bin, "model", &wav)
+            run_whisper(&bin, "model", &wav, true),
+            run_whisper(&bin, "model", &wav, true)
         );
-        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(a.unwrap(), "ok");
         assert_eq!(b.unwrap(), "ok");
+
+        // An interactive caller is turned away while a run holds the slot.
+        let (held, busy) = tokio::join!(run_whisper(&bin, "model", &wav, true), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            run_whisper(&bin, "model", &wav, false).await
+        });
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(held.unwrap(), "ok");
+        assert!(busy.unwrap_err().to_string().contains("busy"));
     }
 }

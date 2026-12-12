@@ -284,7 +284,7 @@ async fn transcribe(
     // Convert + transcribe, then remove the temp files whatever happened.
     let wav_path = path.with_extension("16k.wav");
     let text = match crate::services::whisper::convert_to_wav(&path).await {
-        Ok(wav) => crate::services::whisper::transcribe(&state.config, &wav, model).await,
+        Ok(wav) => crate::services::whisper::transcribe_if_free(&state.config, &wav, model).await,
         Err(e) => Err(e),
     };
     let _ = tokio::fs::remove_file(&path).await;

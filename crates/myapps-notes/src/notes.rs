@@ -343,7 +343,7 @@ async fn handle_dictation(
         std::fs::write(&input_path, &data)?;
         drop(data);
         myapps_core::services::whisper::convert_to_wav(&input_path).await?;
-        myapps_core::services::whisper::transcribe(&state.config, &wav_path, "base").await
+        myapps_core::services::whisper::transcribe_if_free(&state.config, &wav_path, "base").await
     }
     .await;
 

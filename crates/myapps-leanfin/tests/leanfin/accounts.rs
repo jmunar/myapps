@@ -1064,3 +1064,47 @@ async fn linking_an_already_linked_bank_refreshes_rows_instead_of_duplicating() 
         "the known IBAN must reuse its row; only the new one is inserted"
     );
 }
+
+#[tokio::test]
+async fn linking_onto_an_iban_with_two_rows_updates_the_live_one() {
+    use myapps_leanfin::services::enable_banking::{self, AccountId, SessionAccount};
+
+    let app = myapps_test_harness::spawn_app(vec![Box::new(myapps_leanfin::LeanFinApp)]).await;
+    app.seed_and_login(&myapps_leanfin::LeanFinApp).await;
+
+    // Two rows for one IBAN, as the old re-link bug left them: account_uid is
+    // UNIQUE, so updating both at once would fail and link nothing.
+    const IBAN: &str = "ES55 5555 5555 5555 5555 5555";
+    for (uid, archived) in [("dup_archived", 1), ("dup_live", 0)] {
+        sqlx::query(
+            "INSERT INTO leanfin_accounts (user_id, bank_name, bank_country, iban, session_id, account_uid, session_expires_at, account_type, archived) VALUES (1, 'DupBank', 'ES', ?, 'old_sess', ?, '2020-01-01T00:00:00Z', 'bank', ?)",
+        )
+        .bind(IBAN)
+        .bind(uid)
+        .bind(archived)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    }
+
+    let accounts = vec![SessionAccount {
+        uid: "fresh_uid".into(),
+        account_id: Some(AccountId {
+            iban: Some(IBAN.into()),
+        }),
+    }];
+    let expiry = (chrono::Utc::now() + chrono::Duration::days(90)).naive_utc();
+    let linked = enable_banking::apply_new_link(
+        &app.pool, 1, "DupBank", "ES", "new_sess", expiry, &accounts,
+    )
+    .await;
+    assert_eq!(linked, 1);
+
+    let live: (String, String) = sqlx::query_as(
+        "SELECT account_uid, session_id FROM leanfin_accounts WHERE bank_name = 'DupBank' AND archived = 0",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, ("fresh_uid".to_string(), "new_sess".to_string()));
+}

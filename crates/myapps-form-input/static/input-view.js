@@ -21,9 +21,18 @@
     // inside its task: by then every earlier request has landed and renumbered
     // the DOM, so the index sent is the one the server holds.
     var moving = Promise.resolve();
+    // Requests queued or in flight. Reordering is off while any is pending: a
+    // drag renumbers the rows on screen at once, so a save queued before it
+    // would read the new number and land in the wrong row.
+    var pending = 0;
     function enqueue(task) {
+        pending++;
+        refreshReorderState();
         var p = moving.then(task);
-        moving = p.then(null, function() {});  // a failed task must not jam the queue
+        moving = p.then(null, function() {}).then(function() {  // a failed task must not jam the queue
+            pending--;
+            refreshReorderState();
+        });
         return p;
     }
     // 409: the stored CSV changed under this page (another tab, a lost race),
@@ -374,10 +383,6 @@
         var g = rowGroups[idx];
         if (!rowIsEmpty(g) && !confirm(lblDeleteRow)) return;
         btn.disabled = true;
-        // A move computed while this row is still on screen would count it,
-        // so reordering waits until the delete has landed.
-        deleting++;
-        refreshReorderState();
         // The row is removed and the rest renumbered inside the task, before
         // the next queued request reads its index.
         enqueue(function() {
@@ -400,9 +405,6 @@
                 btn.disabled = false;
                 alert(lblRowOpFailed);
             });
-        }).then(function() {
-            deleting--;
-            refreshReorderState();
         });
     });
 
@@ -451,10 +453,9 @@
     var EDGE = 56;  // px from the viewport edge where a drag scrolls the page
     var STEP = 12;  // px scrolled per pointermove there
     var drag = null;  // { g, from, pointerId, handle }
-    var deleting = 0;  // row deletes queued or in flight
 
     function reorderOff() {
-        return !!activeSort || !!activeSearch || deleting > 0;
+        return !!activeSort || !!activeSearch || pending > 0;
     }
 
     function refreshReorderState() {

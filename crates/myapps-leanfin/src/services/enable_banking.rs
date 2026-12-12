@@ -523,16 +523,14 @@ pub async fn apply_reauth_session(
 
         let matched = match iban {
             Some(iban) => {
-                let result = sqlx::query(
-                    "UPDATE leanfin_accounts SET session_id = ?, account_uid = ?, session_expires_at = ? WHERE user_id = ? AND account_type = 'bank' AND iban = ?",
-                )
-                .bind(session_id)
-                .bind(&account.uid)
-                .bind(expires_at)
-                .bind(user_id)
-                .bind(iban)
-                .execute(pool)
-                .await;
+                let result = sqlx::query(IBAN_ROW_UPDATE)
+                    .bind(session_id)
+                    .bind(&account.uid)
+                    .bind(expires_at)
+                    .bind(user_id)
+                    .bind(iban)
+                    .execute(pool)
+                    .await;
 
                 match result {
                     Ok(r) => {
@@ -583,6 +581,16 @@ pub async fn apply_reauth_session(
     updated
 }
 
+/// Move a session onto the user's one bank row for an IBAN. `account_uid` is
+/// UNIQUE, so updating every row with that IBAN fails exactly when there are
+/// several (duplicates left by the old re-link bug, or an archived copy):
+/// take one, preferring a live row over an archived one.
+const IBAN_ROW_UPDATE: &str =
+    "UPDATE leanfin_accounts SET session_id = ?, account_uid = ?, session_expires_at = ?
+     WHERE id = (SELECT id FROM leanfin_accounts
+                 WHERE user_id = ? AND account_type = 'bank' AND iban = ?
+                 ORDER BY archived ASC, id ASC LIMIT 1)";
+
 /// Persist the accounts of a fresh "Link bank" session.
 ///
 /// Linking a bank the user already has (instead of re-authorizing it) returns
@@ -608,17 +616,15 @@ pub async fn apply_new_link(
             .and_then(|id| id.iban.as_deref());
 
         let refreshed = match iban {
-            Some(iban) => sqlx::query(
-                "UPDATE leanfin_accounts SET session_id = ?, account_uid = ?, session_expires_at = ? WHERE user_id = ? AND account_type = 'bank' AND iban = ?",
-            )
-            .bind(session_id)
-            .bind(&account.uid)
-            .bind(expires_at)
-            .bind(user_id)
-            .bind(iban)
-            .execute(pool)
-            .await
-            .map(|r| r.rows_affected()),
+            Some(iban) => sqlx::query(IBAN_ROW_UPDATE)
+                .bind(session_id)
+                .bind(&account.uid)
+                .bind(expires_at)
+                .bind(user_id)
+                .bind(iban)
+                .execute(pool)
+                .await
+                .map(|r| r.rows_affected()),
             None => Ok(0),
         };
 
