@@ -55,20 +55,21 @@ pub async fn transcribe(config: &Config, wav_path: &Path, model: &str) -> anyhow
 /// checked before converting so a busy slot costs no ffmpeg run, and remove
 /// the clip and its WAV whatever happens.
 pub async fn transcribe_clip(config: &Config, clip: &Path, model: &str) -> anyhow::Result<String> {
-    // Removed on drop, so a request dropped mid-way (phone closed the tab)
-    // leaves no recording behind either.
-    let _cleanup = RemoveOnDrop([clip.to_path_buf(), clip.with_extension("16k.wav")]);
-    async {
-        let _permit = try_slot()?;
-        let wav = convert_to_wav(clip).await?;
-        run_whisper(
-            &config.whisper_cli_path,
-            &config.whisper_model_path(model),
-            &wav,
-        )
-        .await
-    }
+    clip_with(
+        &config.whisper_cli_path,
+        &config.whisper_model_path(model),
+        clip,
+    )
     .await
+}
+
+async fn clip_with(whisper_bin: &str, model_path: &str, clip: &Path) -> anyhow::Result<String> {
+    // First, so every exit (busy, failed conversion, or a request dropped
+    // mid-way because the phone closed the tab) removes the recording.
+    let _cleanup = RemoveOnDrop([clip.to_path_buf(), clip.with_extension("16k.wav")]);
+    let _permit = try_slot()?;
+    let wav = convert_to_wav(clip).await?;
+    run_whisper(whisper_bin, model_path, &wav).await
 }
 
 struct RemoveOnDrop([PathBuf; 2]);
@@ -206,5 +207,22 @@ mod tests {
             !survived,
             "whisper kept running after its request was dropped"
         );
+    }
+
+    /// A clip that cannot be transcribed (busy slot, junk audio, or no ffmpeg)
+    /// still leaves no recording or WAV behind.
+    #[tokio::test]
+    async fn a_failed_clip_leaves_no_files() {
+        let dir = std::env::temp_dir().join(format!("myapps-whisper-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("dictate.webm");
+        std::fs::write(&clip, b"not audio").unwrap();
+        std::fs::write(clip.with_extension("16k.wav"), b"stale").unwrap();
+
+        let result = clip_with("/nonexistent/whisper", "model", &clip).await;
+        let left = (clip.exists(), clip.with_extension("16k.wav").exists());
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(result.is_err());
+        assert_eq!(left, (false, false));
     }
 }
