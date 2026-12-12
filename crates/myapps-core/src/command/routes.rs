@@ -277,18 +277,12 @@ async fn transcribe(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let file_id = uuid::Uuid::new_v4();
     let path = dir.join(format!("{file_id}.webm"));
-    tokio::fs::write(&path, &bytes)
+    if let Err(e) = tokio::fs::write(&path, &bytes).await {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+
+    crate::services::whisper::transcribe_clip(&state.config, &path, model)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Convert + transcribe, then remove the temp files whatever happened.
-    let wav_path = path.with_extension("16k.wav");
-    let text = match crate::services::whisper::convert_to_wav(&path).await {
-        Ok(wav) => crate::services::whisper::transcribe_if_free(&state.config, &wav, model).await,
-        Err(e) => Err(e),
-    };
-    let _ = tokio::fs::remove_file(&path).await;
-    let _ = tokio::fs::remove_file(&wav_path).await;
-
-    text.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }

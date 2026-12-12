@@ -15,13 +15,7 @@ pub async fn send(pool: &SqlitePool, config: &Config, user_id: i64, title: &str,
         return;
     };
 
-    let subs: Vec<Subscription> = match sqlx::query_as(
-        "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
-    {
+    let subs = match subscriptions_for(pool, user_id).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("Failed to query push subscriptions: {e}");
@@ -107,9 +101,47 @@ pub async fn send(pool: &SqlitePool, config: &Config, user_id: i64, title: &str,
     }
 }
 
+/// The browsers subscribed by `user_id`: whoever last subscribed from a browser
+/// owns it (the subscribe upsert moves the row to them).
+async fn subscriptions_for(pool: &SqlitePool, user_id: i64) -> sqlx::Result<Vec<Subscription>> {
+    sqlx::query_as("SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+}
+
 #[derive(sqlx::FromRow)]
 struct Subscription {
     endpoint: String,
     p256dh: String,
     auth: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each user's alerts go only to the browsers that user subscribed.
+    #[tokio::test]
+    async fn subscriptions_are_filtered_by_user() {
+        let pool = crate::db::init("sqlite:file:notify_test?mode=memory&cache=shared", &[])
+            .await
+            .unwrap();
+        let a = crate::auth::create_user(&pool, "a", "pw").await.unwrap();
+        let b = crate::auth::create_user(&pool, "b", "pw").await.unwrap();
+        for (user, endpoint) in [(a, "https://push.example/a"), (b, "https://push.example/b")] {
+            sqlx::query(
+                "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES (?, ?, 'k', 'x')",
+            )
+            .bind(user)
+            .bind(endpoint)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let for_a = subscriptions_for(&pool, a).await.unwrap();
+        assert_eq!(for_a.len(), 1);
+        assert_eq!(for_a[0].endpoint, "https://push.example/a");
+    }
 }

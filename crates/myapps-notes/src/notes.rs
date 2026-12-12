@@ -336,18 +336,11 @@ async fn handle_dictation(
     let tmp_dir = std::path::PathBuf::from("data/notes_tmp");
     std::fs::create_dir_all(&tmp_dir)?;
     let input_path = tmp_dir.join(format!("dictate-{}.webm", uuid::Uuid::new_v4()));
-    // convert_to_wav writes next to the input with this extension.
-    let wav_path = input_path.with_extension("16k.wav");
-
-    let result = async {
-        std::fs::write(&input_path, &data)?;
-        drop(data);
-        myapps_core::services::whisper::convert_to_wav(&input_path).await?;
-        myapps_core::services::whisper::transcribe_if_free(&state.config, &wav_path, "base").await
+    let written = std::fs::write(&input_path, &data);
+    drop(data);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&input_path);
+        return Err(e.into());
     }
-    .await;
-
-    let _ = std::fs::remove_file(&input_path);
-    let _ = std::fs::remove_file(&wav_path);
-    result
+    myapps_core::services::whisper::transcribe_clip(&state.config, &input_path, "base").await
 }

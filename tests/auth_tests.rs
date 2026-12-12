@@ -1054,3 +1054,30 @@ async fn core_css_styles_what_the_order_script_writes() {
         "a vertical drag on the handle would scroll the page instead"
     );
 }
+
+/// A shared tablet: A subscribes it, then B logs in there and subscribes it
+/// again. The browser must now belong to B, or A's alerts keep landing in B's
+/// session and B's never arrive.
+#[tokio::test]
+async fn resubscribing_a_browser_moves_it_to_the_new_user() {
+    let app = harness::spawn_app().await;
+    let sub = serde_json::json!({
+        "endpoint": "https://push.example/tablet",
+        "p256dh": "k",
+        "auth": "x",
+    });
+
+    app.login_as("alice", "pw").await;
+    app.server.post("/push/subscribe").json(&sub).await;
+    app.login_as("bob", "pw").await;
+    app.server.post("/push/subscribe").json(&sub).await;
+
+    let owner: String = sqlx::query_scalar(
+        "SELECT u.username FROM push_subscriptions s JOIN users u ON u.id = s.user_id
+         WHERE s.endpoint = 'https://push.example/tablet'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, "bob");
+}

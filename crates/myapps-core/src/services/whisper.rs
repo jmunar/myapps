@@ -49,10 +49,20 @@ pub async fn transcribe(config: &Config, wav_path: &Path, model: &str) -> anyhow
     .await
 }
 
-/// Like [`transcribe`], but fails at once when whisper is already running
-/// (e.g. a long voice job) instead of leaving a person waiting on a phone for
-/// minutes.
-pub async fn transcribe_if_free(
+/// Transcribe a clip someone is waiting on (notes dictation, the command-bar
+/// mic): convert it, fail at once with "busy" rather than queue behind a long
+/// voice job, and remove the clip and its WAV whatever happens.
+pub async fn transcribe_clip(config: &Config, clip: &Path, model: &str) -> anyhow::Result<String> {
+    let result = match convert_to_wav(clip).await {
+        Ok(wav) => transcribe_if_free(config, &wav, model).await,
+        Err(e) => Err(e),
+    };
+    let _ = tokio::fs::remove_file(clip).await;
+    let _ = tokio::fs::remove_file(clip.with_extension("16k.wav")).await;
+    result
+}
+
+async fn transcribe_if_free(
     config: &Config,
     wav_path: &Path,
     model: &str,
