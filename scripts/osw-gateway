@@ -163,12 +163,20 @@ def env_for_gateway() -> dict[str, str]:
 
 
 def gateway_pid() -> int | None:
+    """The pid of our gateway, or None when the recorded one is gone or reused.
+
+    A pid is only proof while the running program is the gateway: after a crash
+    or a reboot, `gateway.pid` can name an unrelated process, and trusting it
+    would make `start` a silent no-op and `stop` signal the wrong program.
+    """
     try:
         pid = int((DATA / "gateway.pid").read_text().strip())
-        os.kill(pid, 0)
-        return pid
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except (OSError, ValueError):
         return None
+    if not any(b"openshell-gateway" in arg for arg in argv):
+        return None
+    return pid
 
 
 def port_held() -> bool:
@@ -179,9 +187,26 @@ def port_held() -> bool:
 
 
 def cmd_start(args) -> int:
+    # One gateway per data directory: a second checkout of this script must not
+    # start another gateway over the same state, and must not `stop` the one
+    # it did not start. In a container (systemd user unit) the port check below
+    # sees the container's loopback, not the host's.
+    others = subprocess.run(
+        ["pgrep", "-f", f"openshell-gateway --config {DATA / 'gateway.toml'}"],
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    if others and str(os.getpid()) not in others:
+        die(
+            f"a gateway for {DATA} is already running (pid {', '.join(others)}); "
+            "use `osw-gateway stop` from the checkout that started it"
+        )
     if gateway_pid():
         say(f"gateway already running (pid {gateway_pid()}) on 127.0.0.1:{PORT}")
         return 0
+    # The recorded pid named nothing (or something else): drop it, so `stop`
+    # and `status` stop reporting a gateway that is not there.
+    (DATA / "gateway.pid").unlink(missing_ok=True)
     if port_held():
         die(
             f"port {PORT} is already in use; stop that process first "
@@ -249,6 +274,7 @@ def cmd_start(args) -> int:
 def cmd_stop(args) -> int:
     pid = gateway_pid()
     if not pid:
+        (DATA / "gateway.pid").unlink(missing_ok=True)
         say("gateway is not running")
         return 0
     os.kill(pid, signal.SIGTERM)

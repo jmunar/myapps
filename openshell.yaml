@@ -29,10 +29,10 @@ image:
   # `localhost/myapps-agent:dev`; set `ref` to that and `builder: podman`.
   builder: podman
   # Optional cgroup limits. Omit both to give the sandbox the host's full
-  # CPU/RAM. A memory cap is still worth considering as an OOM blast radius
-  # guard; a CPU cap mostly slows a single-project build down.
-  # cpu: "4"
-  # memory: 8Gi
+  # CPU/RAM. A memory cap is worth considering as an OOM blast radius guard
+  # (for example `memory: 24Gi` on a 32 GiB host); a CPU cap mostly slows a
+  # single-project build down.
+  # memory: 24Gi
 
 agent:
   # What `osw up` starts: a shell. opencode is installed as an app (`oc`, and
@@ -40,10 +40,13 @@ agent:
   # sandbox shell, git, and `osw check` work without an agent in the way.
   command: ["bash", "-l"]
   # Local host ports forwarded to the sandbox's loopback (e.g. the dev server).
+  # Entries are `port` or `bind_host:port[:guest_host:guest_port]`; the guest
+  # side defaults to the sandbox's 127.0.0.1 and the same port number.
   # Opt-in on purpose: a host port can be held by only one sandbox, so leaving
-  # this empty lets several sessions run at once. `osw up --no-forward` skips
-  # the list for one run, and `osw forward <sandbox>` starts it for a sandbox
-  # that is already running. A busy port is skipped with a warning.
+  # this empty lets several sessions run at once. `OSW_NO_FORWARD=1` or
+  # `osw up --no-forward` skips the list for one run, and `osw forward
+  # <sandbox>` starts it for a sandbox that is already running. A busy port is
+  # skipped with a warning.
   forward: []
   setup:
     - git config --global user.name "${git_user_name}"
@@ -103,7 +106,18 @@ policy:
       - /opt
       - /lib
       - /lib64
-      - /etc
+      # `/etc` is NOT read_only and NOT read_write wholesale: an agent that can
+      # write /etc/profile, /etc/ld.so.preload or a systemd drop-in on a host it
+      # can reach is out of the sandbox. List the files that need reading.
+      - /etc/ssl
+      - /etc/ca-certificates.conf
+      - /etc/resolv.conf
+      - /etc/nsswitch.conf
+      - /etc/passwd
+      - /etc/group
+      - /etc/hosts
+      - /etc/gitconfig
+      - /etc/gitconfig.d
       - /proc
       - /var/log
       - /dev/urandom
@@ -227,10 +241,10 @@ policy:
           enforcement: enforce
           access: read-write
       binaries:
-        - path: ${model_binary}
-        # The symlinks `oc`/`opencode` exec through. The policy matches the
+        # `${model_binary}` is /opt/opencode/bin/opencode (see `model:` above),
+        # plus the symlinks `oc`/`opencode` exec through: the policy matches the
         # kernel-resolved /proc/<pid>/exe, so both ends are listed.
-        - path: /opt/opencode/bin/opencode
+        - path: ${model_binary}
         - path: /usr/bin/oc
         - path: /usr/local/bin/oc
         - path: /usr/bin/opencode

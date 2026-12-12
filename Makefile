@@ -13,13 +13,17 @@ lint:
 test:
 	cargo test --workspace
 
+# scripts/osw and scripts/osw-gateway, which nothing else in CI parses.
+test-scripts:
+	python3 scripts/test_osw.py
+
 # Install the repo's git hooks (dependency audit on push).
 hooks:
 	git config core.hooksPath .githooks
 	chmod +x .githooks/pre-push scripts/hooks/cargo-audit.sh
 
 # CI: runs everything that the GitHub Actions workflow checks
-check: fmt-check lint test
+check: fmt-check lint test test-scripts
 
 fmt-check:
 	cargo fmt -- --check

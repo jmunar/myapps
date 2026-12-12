@@ -5,13 +5,13 @@ Repo-agnostic: all repo-specific configuration lives in `openshell.yaml` at the
 repository root. The launcher only knows the OpenShell CLI and git.
 
 Usage:
-    osw up [branch]        Create/attach the sandbox for <branch> and open a shell
+    osw up [branch]        Create/attach the sandbox and open a shell
     osw down [branch]      Verify work is pushed, then delete the sandbox
     osw export [branch]    Download a patch + bundle from the sandbox
-    osw forward [sandbox]   Start agent.forward ports for a sandbox already running
+    osw forward <sandbox>  Start agent.forward ports for a sandbox already running
     osw shell [branch]     Another shell in the sandbox (--agent: the agent)
     osw check [branch]     Run `make check` inside the sandbox
-    osw logs [branch]      Follow sandbox logs
+    osw logs [branch]      Show sandbox logs
     osw policy [branch]    Print the effective policy (--generated for ours)
     osw ls                 List this repo's sandboxes
     osw doctor             Validate the CLI, image, gateway, providers and policy
@@ -28,7 +28,6 @@ import os
 import re
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -345,7 +344,7 @@ def lint_policy(path: Path) -> None:
 def resolve_branch(root: Path, manifest: dict, arg: str | None, *, allow_base: bool = False) -> str:
     branch = arg or current_branch(root)
     base = str(manifest.get("base_branch", "main"))
-    if branch == base and not allow_base:
+    if branch == base and not allow_base and not arg:
         die(
             f"refusing to sandbox the base branch '{base}'; "
             "pass a feature branch name or create one first"
@@ -410,12 +409,11 @@ def create_args(
         "--policy",
         policy,
     ]
-    # CPU/memory are optional. Omitting them gives the sandbox the host's
-    # resources instead of a fixed cgroup quota.
-    for flag, key in (("--cpu", "cpu"), ("--memory", "memory")):
-        value = image_cfg.get(key)
-        if value:
-            argv += [flag, str(value)]
+    # `image.memory` is optional. Omitting it gives the sandbox the host's RAM
+    # instead of a fixed cgroup quota.
+    value = image_cfg.get("memory")
+    if value:
+        argv += ["--memory", str(value)]
     argv += [
         "--label",
         f"repo={annotations['repo']}",
@@ -471,69 +469,68 @@ def ensure_openshell() -> None:
     openshell_cli()
 
 
-def port_busy(port: int, host: str = "127.0.0.1") -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind((host, port))
-        except OSError:
-            return True
-    return False
+def forward_bind(port: int) -> tuple[str, int, int]:
+    """Split `bind_host:port[:guest_host:guest_port]` into (bind host, port, guest port).
+
+    `host:port` forwards the sandbox's `127.0.0.1:port`, which is the default.
+    A `bind_host` of `*` binds every interface of the host; a bare port has no
+    host at all and must not become one.
+    """
+    parts = str(port).split(":")
+    host = parts[0] if len(parts) > 1 and parts[0] not in ("", "*") else "127.0.0.1"
+    number = int(parts[1]) if len(parts) > 1 else int(parts[0])
+    return host, number, int(parts[-1])
 
 
-def forward_bind(port: int) -> tuple[str, int]:
-    """Split `[bind_address:]port` into (bind address, port)."""
-    if ":" in str(port):
-        host, _, number = str(port).partition(":")
-        return host, int(number)
-    return "127.0.0.1", int(port)
+def listener_pids(port: int) -> list[int]:
+    """The pids listening on host TCP `port`, IPv4 and IPv6 (`ss` needs `:PORT`)."""
+    pids: list[int] = []
+    for query in (f"sport = :{port}", f"[::1]:{port}"):
+        p = run(["ss", "-ltnpH", query], check=False, capture=True)
+        for pid in re.findall(r"pid=(\d+)", p.stdout or ""):
+            if int(pid) not in pids:
+                pids.append(int(pid))
+    return pids
 
 
-def port_owner(port: int, host: str = "127.0.0.1") -> str | None:
-    """The sandbox whose ssh forward holds `port`, if it belongs to OpenShell.
+def port_owner(port: int) -> str | None:
+    """The sandbox id whose forward holds `port`, if OpenShell holds it.
 
-    `openshell forward list` records forwards started by the current process as
-    `alive`, but a `-d` forward from an earlier `osw` is listed, says nothing
-    about whether it runs, and may even be stale. If the host port is bound,
-    inspect the process holding it: OpenShell forwards carry the sandbox id in
-    the `OPENSHELL_FORWARD_SANDBOX_ID=…` environment of their ssh process.
+    `openshell forward list` is not a source of truth: an entry outlives the
+    tunnel it describes. The process holding the port is: an OpenShell forward
+    carries `OPENSHELL_FORWARD_SANDBOX_ID=<id>` in its environment.
     """
     if DRY:
         return None
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind((host, port))
-            return None
-        except OSError:
-            pass
-    p = run(["ss", "-ltnpH", f"sport = :{port}"], check=False, capture=True)
-    match = re.search(r"pid=(\d+)", p.stdout or "")
-    if not match:
-        return None
-    try:
-        argv = Path(f"/proc/{match.group(1)}/cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return None
     marker = "OPENSHELL_FORWARD_SANDBOX_ID="
-    for arg in argv:
-        text = arg.decode(errors="replace")
-        if marker in text:
-            return text.split(marker, 1)[1]
+    for pid in listener_pids(port):
+        try:
+            environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        for entry in environ:
+            text = entry.decode(errors="replace")
+            if text.startswith(marker):
+                return text[len(marker) :]
     return None
 
 
-def forward_owner(port: int, host: str = "127.0.0.1") -> tuple[bool, str | None]:
-    """Whether `port` is held, and whether OpenShell holds it.
+def sandbox_id(name: str) -> str:
+    """The gateway's id for `name` (`sandbox list -o json`), or `name` itself.
 
-    OpenShell names the sandbox id (not the name) in the forward process, so
-    the owner is opaque: any OpenShell holder other than the one we asked for
-    is a different sandbox we must not disturb.
+    The switch loses only the "already forwarded" message: an id that cannot be
+    read simply matches nothing.
     """
-    owner = port_owner(port, host)
-    if owner:
-        return True, owner
-    return port_busy(port, host), None
+    p = osw(
+        "sandbox", "list", "-o", "json", check=False, capture=True, timeout=20
+    )
+    try:
+        for sb in (json.loads(p.stdout or "{}") or {}).get("sandboxes") or []:
+            if isinstance(sb, dict) and sb.get("name") == name and sb.get("id"):
+                return str(sb["id"])
+    except (json.JSONDecodeError, AttributeError):
+        pass
+    return name
 
 
 def gateway_metadata(workspace: str) -> tuple[str, Path, Path]:
@@ -553,7 +550,7 @@ def gateway_metadata(workspace: str) -> tuple[str, Path, Path]:
     return gateway, mtls / "tls.key", mtls / "tls.crt"
 
 
-def tunnel_pid(name: str, host: str, port: int) -> int | None:
+def tunnel_pid(name: str, host: str, port: int, guest: int) -> int | None:
     """The pid of the tunnel `osw` opened for `name` on `host:port`, if alive."""
     record = CACHE_DIR / slugify(name, 40) / "forwards.json"
     try:
@@ -565,7 +562,7 @@ def tunnel_pid(name: str, host: str, port: int) -> int | None:
         argv = Path(f"/proc/{pid}/cmdline").read_bytes() if pid else b""
     except (OSError, TypeError):
         return None
-    if f"-L\0{host}:{port}:".encode() not in argv:
+    if f"-L\0{host}:{port}:127.0.0.1:{guest}".encode() not in argv:
         return None
     return pid
 
@@ -586,33 +583,54 @@ def start_forwards(name: str, ports: list[str]) -> set[int]:
     `openshell sandbox create --forward` hard-fails when the host port is
     taken, so forwarding happens after create. A port held by another sandbox,
     or by an unrelated host process, is skipped with a warning instead of
-    failing the run. A port this sandbox already forwards is left alone.
+    failing the run. A port this sandbox already forwards is left alone, even
+    when another terminal's `osw` started the tunnel.
     Returns the ports that end up forwarded.
     """
     started: set[int] = set()
     workspace = os.environ.get("OPENSHELL_WORKSPACE") or "default"
+    # One ssh_config per sandbox: a tunnel whose -F is this sandbox's file is
+    # this sandbox's tunnel, whether or not this process recorded its pid.
+    own_config = str(CACHE_DIR / slugify(name, 40) / "ssh_config")
+    mine: list[str] | None = None
     for entry in ports:
-        host, port = forward_bind(entry)
+        host, port, guest = forward_bind(entry)
         if DRY:
-            print(f"# ssh -N -L {host}:{port}:127.0.0.1:{port} <{name}>")
+            print(f"# ssh -N -L {host}:{port}:127.0.0.1:{guest} <{name}>")
             started.add(port)
             continue
-        if tunnel_pid(name, host, port) is not None:
+        pids = listener_pids(port)
+        if tunnel_pid(name, host, port, guest) is not None or any(
+            own_config.encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+            for pid in pids
+        ):
             say(f"{host}:{port} is already forwarded by {name}")
             started.add(port)
             continue
-        held, _owner = forward_owner(port, host)
-        if held:
-            warn(f"port {port} is held on the host; skipping `agent.forward: {entry}`")
+        if pids:
+            if mine is None:
+                mine = [sandbox_id(name)]
+            owner = port_owner(port)
+            if owner is not None and owner in mine:
+                say(f"{host}:{port} is already forwarded by {name}")
+                started.add(port)
+                continue
+            warn(
+                f"port {port} is held on the host"
+                + (f" by sandbox {owner}" if owner else "")
+                + f"; skipping `agent.forward: {entry}`"
+            )
             continue
-        pid = forward_tunnel(name, workspace, host, port)
+        pid = forward_tunnel(name, workspace, host, port, guest)
         if pid is not None:
             remember_tunnel(name, host, port, pid)
             started.add(port)
     return started
 
 
-def forward_tunnel(name: str, workspace: str, host: str, port: int) -> int | None:
+def forward_tunnel(
+    name: str, workspace: str, host: str, port: int, guest: int
+) -> int | None:
     """Open the tunnel `openshell forward start -d` would, returning its pid.
 
     The CLI's own bookkeeping records a (sandbox, port) pair before it binds;
@@ -816,12 +834,12 @@ def seed_repo(root: Path, ctx: dict, name: str) -> None:
         )
 
 
-def post_setup(manifest: dict, ctx: dict, name: str) -> None:
+def post_setup(manifest: dict, ctx: dict, name: str, env: dict[str, str]) -> None:
     setup = (manifest.get("agent") or {}).get("setup") or []
     for cmd in setup:
         cmd = subst(cmd, ctx)
         say(f"setup: {cmd}")
-        exec_in(name, ["bash", "-c", cmd], workdir=ctx["workspace"])
+        exec_in(name, ["bash", "-c", cmd], workdir=ctx["workspace"], extra_env=env)
 
 
 def inspect_workspace(ctx: dict, name: str) -> tuple[str, str]:
@@ -904,7 +922,9 @@ def inspect_workspace(ctx: dict, name: str) -> tuple[str, str]:
     return "ready", branch
 
 
-def prepare_workspace(root: Path, manifest: dict, ctx: dict, name: str) -> bool:
+def prepare_workspace(
+    root: Path, manifest: dict, ctx: dict, name: str, env: dict[str, str]
+) -> bool:
     """Create or repair the checkout inside the sandbox.
 
     Returns whether a usable checkout is in place afterwards. `up` is
@@ -939,7 +959,7 @@ def prepare_workspace(root: Path, manifest: dict, ctx: dict, name: str) -> bool:
     if DRY:
         pre_setup(name)
         seed_repo(root, ctx, name)
-        post_setup(manifest, ctx, name)
+        post_setup(manifest, ctx, name, env)
         return True
     # `git clone` refuses a non-empty target, so clear whatever a half-finished
     # attempt left (an empty workspace included). Only `missing` reaches here,
@@ -948,7 +968,7 @@ def prepare_workspace(root: Path, manifest: dict, ctx: dict, name: str) -> bool:
     exec_in(name, ["mkdir", "-p", str(Path(workspace).parent)])
     pre_setup(name)
     seed_repo(root, ctx, name)
-    post_setup(manifest, ctx, name)
+    post_setup(manifest, ctx, name, env)
     return True
 
 
@@ -973,6 +993,11 @@ def attach(manifest: dict, ctx: dict, name: str) -> int:
     say(f"  shell: osw shell {ctx['branch']}")
     say(f"  shell: osw shell {ctx['branch']}   (agent.command: osw shell --agent)")
     say(f"  tear down: osw down {ctx['branch']}")
+    if p.returncode == 130:
+        # Ctrl-C reaches the shell first: this is how a session usually ends,
+        # not a failure. One Ctrl-C on an empty prompt is a plain exit too.
+        say(f"{' '.join(map(str, command))} interrupted; the sandbox keeps running.")
+        return 0
     if p.returncode != 0:
         say(f"{' '.join(map(str, command))} exited with {p.returncode}")
     return p.returncode
@@ -984,7 +1009,7 @@ def attach(manifest: dict, ctx: dict, name: str) -> int:
 
 
 def forward_ports(manifest: dict) -> list[str]:
-    """`agent.forward` entries (`port` or `bind_address:port`), or none.
+    """`agent.forward` entries (`port` or `bind_host:port[:guest_host:guest_port]`).
 
     `OSW_NO_FORWARD=1` disables forwarding for the shell, like `--no-forward`.
     """
@@ -993,23 +1018,28 @@ def forward_ports(manifest: dict) -> list[str]:
     return [str(p) for p in (manifest.get("agent") or {}).get("forward") or []]
 
 
-def check_env(manifest: dict, *, sccache: bool) -> dict[str, str] | None:
-    """Per-command environment for `osw check`, or None to use the sandbox's.
+def check_env(manifest: dict, *, sccache: bool) -> dict[str, str]:
+    """Per-command environment for `osw check`.
 
     The agent image sets `RUSTC_WRAPPER=sccache` with a remote Redis backend.
     A shared cache is not reachable until Redis exists, and a check that is
     failing on the cache must still be able to say whether the code is clean,
     so `osw check` defaults to compiling in the sandbox itself and keeps the
-    shared cache only for the agent's own builds. `SCCACHE_REDIS_ENDPOINT` is
-    kept when the shared cache is requested so the sandbox's sccache talks to
-    the address the policy allows.
+    shared cache only for the agent's own builds. Without `--sccache` every
+    cache pointer is cleared: leaving `SCCACHE_REDIS_ENDPOINT` behind would
+    keep sending anything that does use sccache to the cache being ruled out.
     """
     if not sccache:
-        return {"RUSTC_WRAPPER": ""}
+        return {
+            "RUSTC_WRAPPER": "",
+            "SCCACHE_REDIS_ENDPOINT": "",
+            "SCCACHE_DIR": "",
+            "SCCACHE_SERVER_UDS": "",
+        }
     endpoint = ((manifest.get("agent") or {}).get("env") or {}).get(
         "SCCACHE_REDIS_ENDPOINT"
     )
-    return {"SCCACHE_REDIS_ENDPOINT": str(endpoint)} if endpoint else None
+    return {"SCCACHE_REDIS_ENDPOINT": str(endpoint)} if endpoint else {}
 
 
 def cmd_up(args) -> int:
@@ -1029,8 +1059,11 @@ def cmd_up(args) -> int:
 
     # `sandbox exec` builds its environment from scratch and does not inherit
     # the image's ENV, so a sandbox with no `agent.env` has no PATH at all and
-    # every command fails with "not found". Always give it a usable one.
-    env = {**subst((manifest.get("agent") or {}).get("env") or {}, ctx), "PATH": IMAGE_PATH}
+    # every command fails with "not found". Pass PATH only: `agent.env` belongs
+    # to `agent.setup` and provisioning, not to every later `git`, `make` or
+    # `osw shell`, which should see the sandbox's own environment.
+    env = {"PATH": IMAGE_PATH}
+    setup_env = {**subst((manifest.get("agent") or {}).get("env") or {}, ctx), **env}
     env_from = (manifest.get("agent") or {}).get("env_from") or []
     annotations = {
         "repo": ctx["repo"],
@@ -1046,10 +1079,11 @@ def cmd_up(args) -> int:
         # idempotently so both cases look the same, then resume the checkout.
         # It has to be the manifest's image: the gateway's fallback image has
         # no git or node, so the clone would fail with "git: command not found".
+        image = ensure_image(root, manifest, rebuild=args.rebuild)
         osw(
             *create_args(
                 name,
-                ensure_image(root, manifest, rebuild=False),
+                image,
                 policy,
                 manifest.get("image") or {},
                 manifest.get("providers") or [],
@@ -1070,7 +1104,7 @@ def cmd_up(args) -> int:
         start_if_needed(name)
         # A create interrupted before the clone leaves a sandbox that is
         # running but has no checkout; finish it here instead of attaching.
-        ready = prepare_workspace(root, manifest, ctx, name)
+        ready = prepare_workspace(root, manifest, ctx, name, setup_env)
         start_forwards(name, ports)
         if not ready:
             return 1
@@ -1087,7 +1121,6 @@ def cmd_up(args) -> int:
         osw("sandbox", "stop", name, check=False)
         osw("sandbox", "delete", name, check=False)
 
-    image = ensure_image(root, manifest, rebuild=args.rebuild)
     image_cfg = manifest.get("image") or {}
     providers = manifest.get("providers") or []
 
@@ -1110,7 +1143,7 @@ def cmd_up(args) -> int:
     say(f"creating sandbox {name}...")
     osw(*argv)
     wait_ready(name)
-    if not prepare_workspace(root, manifest, ctx, name):
+    if not prepare_workspace(root, manifest, ctx, name, setup_env):
         return 1
     start_forwards(name, ports)
     if args.no_attach:
@@ -1250,7 +1283,7 @@ def cmd_forward(args) -> int:
     if get_sandbox(args.sandbox) is None:
         die(f"no sandbox named {args.sandbox}")
 
-    ports = [] if args.no_forward else forward_ports(load_manifest(repo_root()))
+    ports = forward_ports(load_manifest(repo_root()))
     if not ports:
         say("no ports to forward (set `agent.forward` in the manifest)")
         return 0
@@ -1322,8 +1355,10 @@ def cmd_ls(args) -> int:
 
 
 def current_branch_or_base(root: Path, manifest: dict) -> str:
-    # `osw ls` should list the repo's sandboxes whatever branch is checked out,
-    # so the branch is only needed for the context, never for the listing.
+    """The checked-out branch, or the base on a detached HEAD.
+
+    `osw doctor` needs a context, and a detached HEAD must not hide a problem.
+    """
     p = git(root, "rev-parse", "--abbrev-ref", "HEAD", check=False, capture=True)
     branch = (p.stdout or "").strip()
     return branch if p.returncode == 0 and branch and branch != "HEAD" else str(
@@ -1469,8 +1504,17 @@ def cmd_doctor(args) -> int:
     elif "host.openshell.internal:" in str(endpoint):
         # The sandbox's sccache keeps this pointer after `down`, so an absent
         # redis is a silent fallback to the local cache, not an error.
-        up = run(["podman", "container", "inspect", "-f", "{{.State.Running}}",
-                  "sccache-redis"], check=False, capture=True).stdout.strip()
+        up = ""
+        for engine in ("podman", "docker"):
+            if shutil.which(engine):
+                up = run(
+                    [engine, "container", "inspect", "-f", "{{.State.Running}}",
+                     REDIS_CONTAINER],
+                    check=False,
+                    capture=True,
+                ).stdout.strip()
+                if up:
+                    break
         print(f"  shared: {REDIS_CONTAINER} on the host: {'running' if up == 'true' else 'NOT running'}")
         if up != "true":
             warnings.append(
@@ -1530,7 +1574,6 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("forward", help="start agent.forward ports for a running sandbox")
     p.add_argument("sandbox", help="sandbox name, as listed by `osw ls`")
-    p.add_argument("--no-forward", action="store_true", help="no-op; for symmetry")
     p.set_defaults(func=cmd_forward)
 
     p = sub.add_parser("shell", help="another shell in the sandbox (--agent: the agent)")

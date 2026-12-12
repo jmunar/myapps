@@ -79,8 +79,8 @@ openshell profile import -f .openshell/providers/openrouter.yaml --global
 
 # Providers. `--from-existing` reads the env var the profile names, so it has
 # to be set *for this command*: an exported empty value is the same error as
-# an unset one.
-OPENROUTER_API_KEY=sk-or-… \
+# an unset one. Keep the key out of the shell history as well as the sandbox.
+OPENROUTER_API_KEY="$(pass show openrouter)" \
   openshell provider create --name my-model --type openrouter --from-existing
 GITHUB_TOKEN=$(gh auth token) \
   openshell provider create --name my-github --type github --from-existing
@@ -181,7 +181,13 @@ and keeps the flags that make it work:
 State lives in `~/.local/share/osw-gateway/` (`state/`, `config/`,
 `gateway.log`, `gateway.pid`). The script refuses to start while another
 process holds 8080, so a leftover `docker-proxy` is named instead of silently
-shadowing the gateway.
+shadowing the gateway. It also refuses to start while a gateway for the same
+data directory runs, because one data directory has one gateway: a second
+checkout of the script would otherwise start a second one over the same state,
+and `stop` from either would take down the other's. `gateway.pid` is trusted
+only while the process it names is the gateway, so after a crash or a reboot
+`start` starts one instead of reporting a stranger as healthy, and `stop` never
+signals that stranger.
 
 Nothing starts at boot on its own. `install-units` writes
 `~/.config/systemd/user/osw-gateway.service` and `osw-redis.service` (both
@@ -345,11 +351,11 @@ every mutation without running it; `--openshell PATH` selects a CLI binary.
 | `workspace` | Checkout path inside the sandbox (`/sandbox/repo`) |
 | `image.ref/context/dockerfile` | Workload image and build context |
 | `image.builder` | `auto` (first working of Docker, Podman), `docker` or `podman` |
-| `image.cpu/memory` | Optional cgroup limits; omitted = host's full CPU/RAM |
+| `image.memory` | Optional cgroup memory limit; omitted = host's full RAM |
 | `agent.command` | What `osw up` opens (`["bash", "-l"]`) |
 | `agent.setup` | Commands run after clone, inside the sandbox |
 | `agent.forward` | Host ports forwarded to the sandbox; empty by default (see [Port forwarding](#port-forwarding)) |
-| `agent.env` | Non-secret environment |
+| `agent.env` | Non-secret environment for `agent.setup` and provisioning; not for every shell (see [Security invariants](#security-invariants)) |
 | `agent.env_from` | Host env vars to copy in (fallback; prefer providers) |
 | `providers` | Provider instances attached at create time |
 | `profiles` | Provider profiles those instances are created from; `osw doctor` checks them |
@@ -363,17 +369,17 @@ Available placeholders: `${repo}`, `${base}`, `${branch}`, `${branch_slug}`,
 
 ### CPU and memory
 
-`image.cpu` and `image.memory` are optional. Omit them and OpenShell passes no
-cgroup limit, so the sandbox uses the host's full CPU and memory. That is the
-right default for one or two concurrent projects: a CPU cap only slows a large
-Rust build, and on Podman a limit also depends on cgroups v2 plus the user
-socket being delegated.
+`image.memory` is optional. Omit it and OpenShell passes no cgroup limit, so
+the sandbox uses the host's full memory. That is the right default for one or
+two concurrent projects.
 
 "No limit" does mean a runaway linker can trigger the host's OOM killer instead
-of being stopped inside the sandbox. If you want a blast-radius guard, set only
-`image.memory` (for example `24Gi` on a 32 GiB host) and leave CPU unlimited.
-Without a CPU cap, cargo runs one rustc per core, so peak memory is higher; set
-`CARGO_BUILD_JOBS` in `agent.env` if that becomes a problem.
+of being stopped inside the sandbox. For a blast-radius guard, set `image.memory`
+(for example `24Gi` on a 32 GiB host). There is no `image.cpu`: a CPU cap mostly
+slows a single Rust build, and on Podman it also depends on cgroups v2 plus the
+user socket being delegated. Without one cargo runs one rustc per core, so peak
+memory is higher; set `CARGO_BUILD_JOBS` in `agent.env` if that becomes a
+problem.
 
 The launcher owns the non-negotiable parts of the policy in the sense that it
 never reads them from the agent's environment; they live committed in the
@@ -402,18 +408,24 @@ bundle. See [Podman gateway](#podman-gateway).
 ### Port forwarding
 
 `agent.forward` lists host ports to forward into the sandbox's loopback, for the
-dev server (`BIND_ADDR` is `127.0.0.1:3000` in `agent.env`). It is **empty by
-default** on purpose: a host port can be held by only one sandbox, so a
-non-empty list makes the second concurrent session start without a forward.
-Set it to `[3000]` when you want to reach the dev server from the host.
+dev server (`BIND_ADDR` is `127.0.0.1:3000` in `agent.env`). An entry is `port`
+or `bind_host:port[:guest_host:guest_port]`; the guest side defaults to the
+sandbox's `127.0.0.1` and the same port number, so a service on another guest
+host or port is written out. It is **empty by default** on purpose: a host port
+can be held by only one sandbox, so a non-empty list makes the second concurrent
+session start without a forward. Set it to `[3000]` when you want to reach the
+dev server from the host.
 
 `osw` forwards after create, not through `sandbox create --forward`, which hard
 fails on a busy port. A port already held by another sandbox, or by an
 unrelated process on the host, is skipped with a warning, so a second `osw up`
 succeeds instead of failing. A port this sandbox already forwards is left
-alone. `osw up --no-forward` skips the list for one run (and `OSW_NO_FORWARD=1`
-for the whole shell), while `osw forward <sandbox>` starts it for a sandbox that
-is already running.
+alone, including a tunnel a second terminal's `osw` opened for the same sandbox:
+the tunnel process is recognised by its `ssh_config` under
+`~/.cache/osw/<repo>/<sandbox>/`, and an OpenShell forward by the sandbox id in
+its environment. `OSW_NO_FORWARD=1` (or `osw up --no-forward`) skips the list for
+one run, while `osw forward <sandbox>` starts it for a sandbox that is already
+running.
 
 The tunnel is ssh over the gateway's client certificate, opened through
 `openshell ssh-proxy` — the same path `openshell forward start` uses — but not
@@ -439,6 +451,15 @@ osw-opened forwards.
 - **GitHub push is repo-scoped.** The `github_git` rule only permits
   `git-receive-pack` for `${repo_owner}/${repo_name}.git`; the provider's
   broader read-only rules still apply.
+- **`/etc` is not writable.** `/etc` is listed file by file under `read_only`
+  (`/etc/ssl`, `resolv.conf`, `gitconfig.d`, …), never as a directory and never
+  in `read_write`: writing `/etc/profile`, `/etc/ld.so.preload` or a systemd
+  drop-in is a way out of the sandbox on a host reachable from it. Add an entry
+  when a tool needs one, not the whole directory.
+- **`agent.env` is not applied to every shell.** It is handed to `agent.setup`
+  and to provisioning; `osw shell`, `osw check` and every `sandbox exec` see the
+  sandbox's own environment plus `PATH`, so a change made with
+  `openshell policy update` is not silently overridden by the manifest.
 
 ## Known gaps
 
@@ -461,6 +482,16 @@ osw-opened forwards.
   change.
 - OpenShell is 0.1.x. `doctor` checks `openshell.min_version`; bump it
   deliberately.
+- `agent.env` reaches `agent.setup` and provisioning only. A command that needs
+  one of those values in an `osw shell` (for example `DATABASE_URL` before
+  `cargo run`) sets it itself, or the image's `ENV` carries it.
+- The gateway's pid file is trusted only while `/proc/<pid>/cmdline` is the
+  gateway. A process that reused the number cannot make `start` a no-op or make
+  `stop` signal it, but a gateway whose argv lost the binary name would be
+  reported as not running.
+- One data directory per host: `osw-gateway start` refuses while another
+  checkout's gateway runs on it, and `stop` is meant for the checkout that
+  started it.
 
 ## Troubleshooting
 
@@ -599,6 +630,22 @@ Two traps were found while testing, both from `openshell forward start`:
   CLI uses) and keeps its own pid record under `~/.cache/osw/<repo>/<sandbox>/`.
 - `alive` in `forward list` is unreliable, so ownership is decided by which
   process holds the socket (`ss -ltnp`), not by the listing.
+
+Reviewed later, three ownership bugs made that logic answer the wrong question:
+
+- The `ss` filter was `sport = :PORT` with a space, which `ss` never matches, so
+  an OpenShell forward was never recognised; `[::1]` listeners were not queried
+  at all. It is `sport = :PORT`, tried for both families.
+- The sandbox id was read from `/proc/<pid>/cmdline`, where an environment
+  variable does not live. It is read from `/proc/<pid>/environ`, and compared
+  with `sandbox list -o json` so a sandbox's own forward says "already
+  forwarded" instead of "held by another sandbox".
+- A tunnel another terminal's `osw` started for the same sandbox (no pid file in
+  this process) was treated as foreign. It is recognised by its `-F` pointing at
+  this sandbox's `ssh_config`.
+
+Entry syntax is `port` or `bind_host:port[:guest_host:guest_port]`, so a guest
+service somewhere other than `127.0.0.1:<same port>` can be reached.
 
 Tested with the throwaway gateway (rebuilt from the recipe above):
 
@@ -869,6 +916,17 @@ Traps found while testing, fixed in `scripts/osw-gateway`:
   out `TimeoutStopSec` (90s) and SIGKILLed podman, skipping Redis's clean AOF
   close. The unit now has `ExecStop=podman stop sccache-redis`; the data
   survived the kill, but the unit reported `failed` after 90s.
+- `gateway.pid` was trusted without checking it names the gateway. A gateway
+  that died without `stop` (crashed, or SIGKILLed by systemd after the stop
+  timeout) left a pid that a later process reused, so `start` reported a healthy
+  gateway and exited 0. A pid now counts only while
+  `/proc/<pid>/cmdline` is the gateway; `start` clears a stale file and `stop`
+  never signals a stranger. Repro: write a `sleep`'s pid into `gateway.pid` in a
+  throwaway data dir, and `start` came back "already running" with the port
+  free.
+- Two checkouts of the script shared one data directory, so one could start a
+  gateway over another's state and `stop` it. `start` now refuses while a
+  gateway for that data directory runs.
 
 Not yet done: a real reboot (only the unit restart stands in for it), and
 nothing calls `install-units` automatically; it is a one-off per host, and
@@ -883,8 +941,9 @@ without touching the real cache.
 - Test `osw down` with clean and dirty work; test `osw export` then
   `osw down --force`.
 - Remove the throwaway gateway, sandboxes and Redis.
-- Commit on a branch (`make bump-minor` for a new capability), update docs for
-  any behavior that changed, and open the PR.
+- Commit on a branch, update docs for any behavior that changed, and open the
+  PR. The version stays a patch bump: `CD` requires a version higher than the
+  last tag, and a minor bump is a separate decision from shipping this.
 
 Current files for this work: `openshell.yaml`, `.openshell/agent.Dockerfile`,
 `.openshell/providers/`, `scripts/osw`, `scripts/osw-gateway`, this document,
