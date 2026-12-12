@@ -215,8 +215,9 @@ visibility into spending patterns.
 ### CI/CD
 
 - GitHub Actions enforces formatting (rustfmt), linting (clippy with
-  warnings-as-errors, across all targets so test code is linted too), and tests
-  on every push and pull request.
+  warnings-as-errors, across all targets so test code is linted too), tests,
+  and `scripts/test_osw.py` (the `osw` scripts are Python, which no Rust tool
+  parses) on every push and pull request.
 - Merging to `main` triggers automatic deployment: the CD pipeline auto-bumps
   the version, cross-compiles for aarch64, creates a GitHub Release with the
   binary, then deploys to staging and production (with smoke tests). Deploys
@@ -227,6 +228,13 @@ visibility into spending patterns.
   version bumps.
 - A Makefile provides local shortcuts that mirror CI checks (`make check`) and
   GitHub environment setup (`make gh-env`).
+
+### Development environment
+
+- Agent sessions can run in an OpenShell sandbox with its own checkout,
+  toolchain and scoped capabilities, no host home directory, and no open
+  network: `osw up <branch>` creates or resumes one per branch. See
+  [openshell.md](openshell.md).
 
 ### Deployment
 

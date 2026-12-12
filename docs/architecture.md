@@ -103,7 +103,8 @@ myapps/
 │   │   ├── tests/
 │   │   └── src/               # bundle.rs: the prepared-dataset format
 │   ├── myapps-challenges-prep/ # Workstation tool: prepares dataset bundles (never deployed); datasets/ holds the data-science deck, solves/ the kept solver runs
-│   └── myapps-test-harness/ # Shared test utilities (spawn_app, spawn_app_with, Options, TestApp)
+│   └── myapps-test-harness/ # Shared test utilities (spawn_app, spawn_app_with, Options, TestApp);
+│                            # test servers bind 127.0.0.2 so sandbox metadata probes miss them
 ├── tests/                   # Root integration tests
 │   ├── harness/mod.rs       # Platform spawners over myapps-test-harness (all apps registered)
 │   └── auth_tests.rs        # Platform auth, launcher, settings, invite tests
@@ -113,13 +114,17 @@ myapps/
 ├── tools/
 │   └── notes-vendor/        # npm + esbuild setup that produces static/notes-vendor.bundle.js
 ├── .opencode/               # OpenCode commands and subagent prompts
+├── .openshell/              # osw agent image + provider profiles (see docs/openshell.md)
+├── openshell.yaml           # osw sandbox manifest for this repo
 ├── .githooks/               # Git hooks installed by `make hooks`
 ├── .github/
 │   ├── workflows/           # CI, CD, audit
 │   └── dependabot.yml
 ├── Makefile                 # Dev shortcuts (workspace-wide: fmt, lint, test, check)
 ├── deploy.sh                # Deploy script (release-deploy for CI, build/install for local)
-└── scripts/                 # Screenshot automation and git-hook scripts
+└── scripts/                 # Screenshot automation, git-hook scripts,
+                             # osw + osw-gateway (OpenShell sandboxes) and their
+                             # self-check test_osw.py
 ```
 
 ## Routing Structure

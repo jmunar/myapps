@@ -3,6 +3,10 @@
 Use git worktrees to work on multiple tickets simultaneously. Each worktree is
 a full working copy on its own branch, sharing the same git history.
 
+For an agent session in an isolated sandbox rather than on the host, use
+`osw up <branch>` instead — see [OpenShell](openshell.md). The two must not be
+mixed on the same branch: there is only one writer.
+
 ## Quick Reference
 
 ```bash
