@@ -472,44 +472,29 @@ Podman (no Redis in the trial). `osw check` now
 compiles without the shared cache unless given `--sccache`, because the
 sandbox's sccache pointer outlives whatever Redis existed when it was set.
 
-### 3. Chase `delete_manual_account` (blocker for a green `make check`)
+### 3. `delete_manual_account` / a red `make check` in a sandbox — done
 
-Repro inside a sandbox:
+The symptom was a phantom: one test failing with `405` and a different test
+name on each run. Two harness bugs were behind it, both fixed in
+`crates/myapps-test-harness`:
 
-```bash
-openshell sandbox exec -n <sandbox> --no-login-shell \
-  --workdir /sandbox/repo -- bash -lc \
-  'ulimit -n 65535; cargo test -p myapps-leanfin --test integration -- --test-threads=1'
-```
+- **`expect_success_by_default()`.** The harness panicked on any non-2xx
+  response, but dozens of tests deliberately provoke 4xx/3xx (validation
+  errors, unauthenticated requests, redirects). axum-test records that panic in
+  a thread-local that whichever test thread polls next picks up, so the message
+  ("got 405") was attributed to an unrelated test — the delete request itself
+  answered 303. Removed; `expect_failure()` still enforces failure where used.
+- **Binding the test server to `127.0.0.1`.** Once the masking panic was gone,
+  the real error appeared: roughly once per full run, a request to the test
+  server's ephemeral port failed with `tcp connect error: Permission denied`.
+  An OpenShell sandbox answers a Google-metadata-style probe on a `127.0.0.1`
+  port through a listener its own socket table does not show; a test server
+  that draws that port is unreachable. The harness now binds `127.0.0.2` (the
+  whole `127.0.0.0/8` block is loopback on Linux), which the sandbox never
+  touches.
 
-Observed: 227 passed, `leanfin::manual_accounts::delete_manual_account`
-(`crates/myapps-leanfin/tests/leanfin/manual_accounts.rs:253`) returns **405**
-where it expects **303**.
-
-Known facts:
-
-- The same test passes alone inside the sandbox.
-- The full LeanFin integration binary fails in the sandbox, both parallel and
-  serial.
-- The same command on the host passed **228/228**.
-- Raising `ulimit -n` to 65535 did not help. The sandbox starts with soft
-  `1024` and hard `524288`; this is not the cause.
-- It is not a policy denial: other POSTs and the same route in isolation work.
-- The trial sandbox container was committed to an image and its exact
-  `/sandbox/repo` (with the same build) run without the sandbox isolation:
-  **228/228 passed**. So it is not the code, not the harness transport and not
-  test order; something in the sandbox's execution environment changes the
-  routing of that one request.
-- A likely mechanism: axum only answers 405 when the matched route accepts no
-  POST. `/accounts/{id}/delete` is registered twice, once as a POST route and
-  once through the generic `/accounts/manual/{id}/{action}` POST route; if in
-  the sandbox only the path resolves to the manual route, the symptom is a 405.
-
-Next move: add a temporary layer in `spawn_app` that logs the matched route
-template (`MatchedPath`) and response status per request, and run the
-`manual_accounts` tests inside a real sandbox to see which route matched. Do not
-change product code until the response is understood; if it is the harness,
-fixing the harness (not the route) is the likely resolution.
+Verified: `cargo test --workspace` green on the host (32 suites) and in the
+Podman sandbox, and `osw check` (fmt, clippy, full test suite) green there.
 
 ### 3a. `osw` must forward `XDG_CONFIG_HOME` into `sandbox exec` (fixed)
 
