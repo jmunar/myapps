@@ -391,6 +391,14 @@ it becomes `DEPLOY_*`) and the table in `docs/deployment.md`.
 - **Background work may slow down Javier's session on the nucbox.** One
   whisper job on the iGPU is short; if it bites, `Nice=`/`CPUWeight=` on the
   unit is the knob, not scheduling logic in MyApps.
+- **The services cost about 7 GB of the nucbox's RAM while it is on.** That
+  is whisper large-v3-turbo plus the 7B llama with its context, held in GTT,
+  which on the iGPU is system RAM, on a box with 30 GiB and no swap. When
+  Javier needs that memory for his own models, he runs `systemctl stop
+  whisper-server llama-server`. MyApps then falls back to the odroid, which
+  is why the fallback has to be solid. Both units get `OOMScoreAdjust=1000`,
+  so if memory runs out the kernel kills them first, not his work. Phase 1
+  records their real resident size.
 - **Power-off first, suspend later.** WoL from S5 is what infra already
   proves. Suspend (S3/s2idle) would make a wake take seconds instead of a
   cold boot. That could change the interactive rule above, but WoL from
