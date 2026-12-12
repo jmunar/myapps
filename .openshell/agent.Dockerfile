@@ -16,7 +16,7 @@ ARG NODE_MAJOR=22
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git gh jq make pkg-config sqlite3 libssl-dev ripgrep strace procps \
+      ca-certificates curl git gh jq make pkg-config sqlite3 libssl-dev ripgrep strace procps unzip \
  && curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/*
@@ -56,10 +56,30 @@ ENV HOME=/home/sandbox \
     RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:/home/sandbox/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# Install the agent while HOME points at the sandbox user, so any per-user
-# state it writes is owned by the right account.
-RUN HOME=/home/sandbox npm install --global opencode-ai \
- && npm cache clean --force
+# OpenCode 2, as the app image ships it: the per-platform binary from
+# @opencode/cli-<os>-<arch>, and bun beside it (it fetches models and plugins
+# through bun). Not `npm install opencode-ai`, which only ever carries
+# OpenCode 1: that package's npm `latest` is frozen at 1.19.6, and its own
+# installer refuses 2.x. The versions are pinned so a rebuild is reproducible;
+# bump OPENCODE_VERSION deliberately.
+ARG OPENCODE_VERSION=2.5.1
+ARG BUN_VERSION=1.4.5
+
+RUN arch="$(uname -m)" \
+ && case "$arch" in aarch64) arch=arm64 ;; *) arch=x64 ;; esac \
+ && mkdir -p /opt/opencode \
+ && curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-${arch}/-/cli-linux-${arch}-${OPENCODE_VERSION}.tgz" -o /tmp/opencode.tgz \
+ && tar xzf /tmp/opencode.tgz -C /opt/opencode --strip-components=1 \
+ && rm /tmp/opencode.tgz \
+ && ln -s /opt/opencode/bin/opencode /usr/local/bin/oc \
+ && ln -s /opt/opencode/bin/opencode /usr/local/bin/opencode
+
+RUN arch="$(uname -m)" \
+ && case "$arch" in aarch64) arch=aarch64 ;; *) arch=x64 ;; esac \
+ && curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${arch}.zip" -o /tmp/bun.zip \
+ && unzip -q /tmp/bun.zip -d /tmp/bun \
+ && install -m 0755 "/tmp/bun/bun-linux-${arch}/bun" /usr/local/bin/bun \
+ && rm -rf /tmp/bun.zip /tmp/bun
 
 RUN mkdir -p /sandbox /home/sandbox/.cargo \
  && chown -R sandbox:sandbox /sandbox /home/sandbox

@@ -1,9 +1,10 @@
 # OpenShell Sandboxed Development
 
-`osw` runs an OpenCode session for a branch inside an [OpenShell][os]
-sandbox. The agent gets a real git checkout, a Rust toolchain and the
-capabilities it needs; it does not get your home directory, `.env`, deploy
-config, SSH keys, or an open network.
+`osw` gives a branch a real git checkout, a Rust toolchain and the
+capabilities it needs, inside an [OpenShell][os] sandbox. It does not get your
+home directory, `.env`, deploy config, SSH keys, or an open network.
+OpenCode is installed in the image as an ordinary app: `osw up` drops you at a
+shell in the checkout and you start `oc` (or `opencode`) when you want it.
 
 One command per branch:
 
@@ -42,30 +43,60 @@ openshell sandbox connect <name> --editor vscode
 
 ## Prerequisites
 
-1. OpenShell installed with a local gateway. The Docker (or rootless Podman)
-   driver is the right fit: the VM driver's rootfs is memory-backed, which is a
-   poor match for Rust `target/` directories.
-2. A container engine to build the agent image: Docker, or Podman (with the
-   user socket running, `systemctl --user enable --now podman.socket`). `auto`
-   uses the first of the two that works; on a Podman gateway set
-   `image.builder: podman` and a `localhost/…` `image.ref` — see
-   [Image builder](#image-builder).
+1. OpenShell installed with a local gateway. `scripts/osw-gateway install`
+   downloads the 0.1.12 CLI, gateway and Podman driver, verifies the release
+   checksums and installs them under `~/.local`, so nothing lives in `/tmp` and
+   a reboot keeps the gateway, its state and its sandboxes. The Docker (or
+   rootless Podman) driver is the right fit: the VM driver's rootfs is
+   memory-backed, which is a poor match for Rust `target/` directories.
+2. A container engine the gateway can see: Podman with the user socket
+   running (`systemctl --user enable --now podman.socket`), or a real Docker
+   daemon. `scripts/osw-gateway start` defaults to the Podman driver. `osw`
+   itself builds the agent image with whichever engine `image.builder` names;
+   on a Podman gateway set `image.builder: podman` and a `localhost/…`
+   `image.ref` — see [Image builder](#image-builder).
 3. Provider instances for the model and GitHub. Providers keep the real
    credential outside the sandbox; the agent sees an opaque placeholder.
+   OpenShell 0.1.12 ships no provider profiles, so the two this repo needs
+   live in [`.openshell/providers/`](../.openshell/providers/) and are
+   imported once per gateway:
 
 ```bash
-openshell provider list-profiles
-openshell provider create --name my-github --type github --from-existing   # reads GITHUB_TOKEN
-openshell provider create --name my-model  --type <profile> --from-existing
+scripts/osw-gateway install
+# The installer links the CLI into ~/.local/bin, which a shell that started
+# before the install does not have on PATH yet; open a new shell or:
+export PATH="$HOME/.local/bin:$PATH"
+
+scripts/osw-gateway start
+openshell gateway add https://127.0.0.1:8080 --local --name local \
+  --env OPENSHELL_LOCAL_TLS_DIR="$HOME/.local/share/osw-gateway/state/tls"
+
+# Profiles (platform scope: visible to every workspace on the gateway).
+openshell profile lint   -f .openshell/providers/github.yaml
+openshell profile import -f .openshell/providers/github.yaml --global
+openshell profile lint   -f .openshell/providers/openrouter.yaml
+openshell profile import -f .openshell/providers/openrouter.yaml --global
+
+# Providers. `--from-existing` reads the env var the profile names, so it has
+# to be set *for this command*: an exported empty value is the same error as
+# an unset one.
+OPENROUTER_API_KEY=sk-or-… \
+  openshell provider create --name my-model --type openrouter --from-existing
+GITHUB_TOKEN=$(gh auth token) \
+  openshell provider create --name my-github --type github --from-existing
 ```
 
-Then edit `openshell.yaml`:
+The `openrouter.yaml` here differs from upstream in one line: `binaries` is
+`/opt/opencode/bin/opencode`, the OpenCode 2 binary the image installs (reached
+as `oc` / `opencode` through `/usr/local/bin`). A profile that names a path
+missing from the image matches nothing, and the model request is denied.
 
-```yaml
-providers: [my-github, my-model]
-model:
-  host: openrouter.ai        # must match your provider profile
-```
+`openshell.yaml` already lists `providers: [my-github, my-model]` and
+`profiles: [github, openrouter]`; `osw doctor` reports each provider and each
+profile as `ok` or `MISSING`. `model.host` is `openrouter.ai`, the endpoint
+OpenCode's OpenRouter provider calls; the imported profile contributes the
+same endpoint, so the manifest's `model_api` rule is redundant and may be
+dropped if the gateway ever rejects the pair.
 
 Prefer providers. `agent.env_from` exists as a fallback for a quick trial, but
 anything passed that way is readable by the agent.
@@ -78,7 +109,10 @@ ln -sf "$PWD/scripts/osw" ~/.local/bin/osw
 ```
 
 `osw` needs Python 3 and PyYAML on the host. If you would rather not install it,
-`./scripts/osw` works from the repo.
+`./scripts/osw` works from the repo. It finds the CLI through `--openshell`,
+`OSW_OPENSHELL`, `PATH`, or else `~/.local/bin/openshell` (where
+`osw-gateway install` puts it), so an old shell without the new PATH entry
+still works.
 
 ## Local gateway (container, no system install)
 
@@ -127,6 +161,33 @@ docker run -d --name openshell-gateway --restart unless-stopped \
 OPENSHELL_LOCAL_TLS_DIR="$BASE/state/tls" \
   openshell gateway add https://127.0.0.1:8080 --local --name local
 ```
+
+with `OPENSHELL_LOCAL_TLS_DIR="$HOME/.local/share/osw-gateway/state/tls"` set
+for that one command. The [scripted setup](#prerequisites) does the same under
+`~/.local`.
+
+`scripts/osw-gateway` writes this recipe out under `~/.local` instead of `/tmp`
+and keeps the flags that make it work:
+
+| Command | What it does |
+| --- | --- |
+| `scripts/osw-gateway install` | Download the 0.1.12 CLI, gateway and Podman driver; verify the release SHA-256; install to `~/.local/bin` and `~/.local/libexec/openshell` |
+| `scripts/osw-gateway start` | Generate TLS on first run, write the gateway config, start the gateway on `127.0.0.1:8080` (`--driver podman` by default) |
+| `scripts/osw-gateway stop` | Stop the gateway it started |
+| `scripts/osw-gateway status` | Whether it runs, and `openshell status` |
+
+State lives in `~/.local/share/osw-gateway/` (`state/`, `config/`,
+`gateway.log`, `gateway.pid`). The script refuses to start while another
+process holds 8080, so a leftover `docker-proxy` is named instead of silently
+shadowing the gateway. It has no systemd unit: it survives a reboot only if
+you run `start` again (or wrap it in a user unit).
+
+The installed CLI goes to `~/.local/bin/openshell`. A shell opened before
+`install` does not have that directory on `PATH`, so `openshell …` fails there
+with "command not found" until a new shell is opened (or `PATH` is exported).
+`osw` does not depend on it: it falls back to `~/.local/bin/openshell` and
+runs the resolved path, because `sandbox exec` runs with an environment built
+from scratch that has no `PATH` at all.
 
 Keep the published port equal to the container port (8080). The Docker driver
 runs the sandbox supervisor with host networking and calls back to the
@@ -182,11 +243,16 @@ osw up feat-add-category
    `repo:branch` to avoid cross-repo collisions);
 4. waits for readiness, sets up the GitHub credential helper, clones the branch
    at `--depth 50`, and runs the manifest's `agent.setup` commands;
-5. attaches to `opencode`.
+5. opens the manifest's `agent.command` — `bash -l` in `/sandbox/repo`.
 
-Re-running `up <branch>` attaches to the existing sandbox. If the manifest
-changed, it warns: filesystem, process and Landlock changes need a recreate
-(`osw up --recreate <branch>`); network rules can be updated live.
+Start the agent from that shell with `oc` (OpenCode 2; `opencode` is an alias),
+or anything else the image has: `cargo`, `make`, `git`, `gh`, `sqlite3`.
+`osw shell <branch>` gives another shell, `osw shell <branch> --agent` runs
+the manifest command without attaching to the existing sandbox.
+
+Re-running `up <branch>` opens another shell in the existing sandbox. If the
+manifest changed, it warns: filesystem, process and Landlock changes need a
+recreate (`osw up --recreate <branch>`); network rules can be updated live.
 
 ### Resumable `up`
 
@@ -207,11 +273,11 @@ start over with `osw up --recreate <branch>`.
 
 | Command | What it does |
 | --- | --- |
-| `osw up [branch]` | Create/attach and run the agent, re-seeding a missing checkout (`--recreate`, `--rebuild`, `--no-forward`) |
+| `osw up [branch]` | Create/attach a sandbox and open a shell in the checkout, re-seeding a missing one (`--recreate`, `--rebuild`, `--no-forward`) |
 | `osw down [branch]` | Refuse dirty/unpushed, then delete the sandbox |
 | `osw export [branch]` | Download `.osw-export/worktree.patch` + `repo.bundle` to `~/osw-exports/` |
 | `osw forward <sandbox>` | Start `agent.forward` ports for a sandbox that is already running |
-| `osw shell [branch]` | Extra `bash -l` in the sandbox |
+| `osw shell [branch]` | Another shell in the sandbox (`--agent`: the manifest's command) |
 | `osw check [branch]` | Run `make check` inside the sandbox (`--sccache` to compile through the shared cache) |
 | `osw logs [branch]` | Sandbox logs (`--tail`, `--since 10m`) |
 | `osw policy [branch]` | Effective policy (`--generated` for the local file, `--lint`) |
@@ -231,12 +297,13 @@ every mutation without running it; `--openshell PATH` selects a CLI binary.
 | `image.ref/context/dockerfile` | Workload image and build context |
 | `image.builder` | `auto` (first working of Docker, Podman), `docker` or `podman` |
 | `image.cpu/memory` | Optional cgroup limits; omitted = host's full CPU/RAM |
-| `agent.command` | The agent process (`["opencode"]`) |
+| `agent.command` | What `osw up` opens (`["bash", "-l"]`) |
 | `agent.setup` | Commands run after clone, inside the sandbox |
 | `agent.forward` | Host ports forwarded to the sandbox; empty by default (see [Port forwarding](#port-forwarding)) |
 | `agent.env` | Non-secret environment |
 | `agent.env_from` | Host env vars to copy in (fallback; prefer providers) |
 | `providers` | Provider instances attached at create time |
+| `profiles` | Provider profiles those instances are created from; `osw doctor` checks them |
 | `model.host/binary` | Host and binary for the model endpoint rule |
 | `policy` | Full OpenShell policy; `${...}` placeholders are substituted |
 
@@ -355,9 +422,9 @@ is simpler while iterating). Do not filter logs with `--level warn`; policy
 events are INFO.
 
 **Binary mismatch.** Rules match the executable that opens the connection or a
-parent process. `git` spawns `/usr/lib/git-core/git-remote-https`; an
-`opencode` npm install may run as `/usr/bin/node`. The log line names the real
-path; add it.
+parent process. `git` spawns `/usr/lib/git-core/git-remote-https`; OpenCode 2
+runs from `/opt/opencode/bin/opencode` (`oc` and `opencode` are symlinks to
+it). The log line names the real path; add it.
 
 **Push denied.** The GitHub provider is read-only by default. The manifest
 already allows `git-receive-pack` for this repository; if the log shows a
@@ -367,6 +434,43 @@ different path, the remote URL or owner/repo parsing is wrong.
 provider injects a variable name other than `GITHUB_TOKEN`/`GH_TOKEN`. Attach
 the provider; for a public read-only clone the helper failure is harmless.
 
+**`oc`/`opencode` seems to hang, with no output.** It is drawing into a
+terminal it cannot reach, or it is retrying a request the policy denies. Check
+in this order:
+
+1. **It is a TUI, not a server.** `openshell sandbox connect` gives a shell,
+   not a second view of a running `oc`, so nothing appears to "join". Each
+   `oc` is its own process with its own terminal. Run `osw up` from a real
+   terminal.
+2. `osw logs <branch>` (not `--level warn`) shows `NET:OPEN ... DENIED` lines
+   naming the host and the resolved binary. OpenCode 2 contacts
+   `models.opencode.ai` at startup (its catalogue) and fetches plugins
+   through bun. The manifest allows both, matched on
+   `/opt/opencode/bin/opencode`. A missing entry there is a silent deny,
+   retried forever.
+3. OpenCode's own log, `/home/sandbox/.local/share/opencode/log/opencode.log`,
+   has the same picture from its side.
+
+**`oc: Permission denied`, or `git status` inside `/sandbox/repo` says "not a
+git repository".** The filesystem policy is enforced by Landlock and needs
+every component listed: OpenCode 2 lives in `/opt/opencode` (so `/opt` is in
+`read_only`), and `git` refuses a checkout that it cannot confirm it owns.
+Both are in the manifest; re-apply with `osw up`, or `osw up --recreate` after
+changing them, since filesystem changes do not hot-reload.
+
+**Want a newer OpenCode.** The image pins `OPENCODE_VERSION` (an
+`@opencode/cli-linux-<arch>` release, currently 2.5.1) and `BUN_VERSION`. Bump
+them in `.openshell/agent.Dockerfile` and `osw up --rebuild`. Note that
+`npm install -g opencode-ai` only ever installs OpenCode 1: that package's npm
+`latest` is frozen at 1.19.6, which is why the old image looked years behind.
+If a future OpenCode moves its binary out of `/opt/opencode`, update
+`read_only`, `model.binary` and `.openshell/providers/openrouter.yaml`
+together: the policy matches the resolved path, not the `oc` symlink.
+
+Policy changes hot-reload: `openshell policy update <sandbox> --add-endpoint
+host:443:read-only:rest:enforce --binary <path> --rule-name <name> --wait` adds
+one without recreating the sandbox.
+
 **Model denied.** `model.host` does not match the endpoint your OpenCode
 provider calls. Change it in the manifest and re-run. Streaming model responses
 go through the same L7 rule.
@@ -375,7 +479,8 @@ go through the same L7 rule.
 
 Copy three things: `openshell.yaml`, `.openshell/agent.Dockerfile` (or point
 `image.ref` at a shared image), and an `osw` on `PATH`. Change `repo`,
-`image.ref`, `agent.command`, and the network allowlist. Nothing in
+`image.ref`, `agent.command`, and the network allowlist. Import a provider
+profile whose `binaries` name the paths in your image. Nothing in
 `scripts/osw` is myapps-specific.
 
 ## Open work (next session)
@@ -543,21 +648,142 @@ Tested against the Podman throwaway gateway by mutating `/sandbox/repo` in
 cloned on `main`, detached HEAD and a commit with its tree object deleted; the
 healthy path re-runs nothing.
 
-### 5. Real gateway and providers
+### 5. Real gateway and providers — done (pending the model key and an interactive run)
 
-- Install OpenShell properly (system installer, or the container recipe above
-  with `$HOME` paths). Do not keep using `/tmp`.
-- Create the providers:
+Nothing under `/tmp` remains: the throwaway Podman sandbox, its `:8081`
+gateway, the `/tmp/opencode/{oshell,podman-os,openshell-*}` trees and a
+`dockerd` left running from the 2026-12-11 trial (its deleted binary still
+held `:8080`) were removed.
+
+- **Installed.** `scripts/osw-gateway install` fetches the 0.1.12 CLI, gateway
+  and Podman driver from the release, verifies them against the published
+  SHA-256 lists and installs them under `~/.local`. The system installer was
+  not used; the scripted route keeps the gateway unprivileged.
+- **Gateway.** `scripts/osw-gateway start` runs the Podman driver on
+  `127.0.0.1:8080` with state under `~/.local/share/osw-gateway/`, registered
+  as the `local` gateway. `openshell status` reports connected, mTLS,
+  0.1.12.
+- **Profiles.** 0.1.12 ships **no** built-in provider profiles
+  (`provider list-profiles` is empty), so `github` and `openrouter` are
+  imported from [`.openshell/providers/`](../.openshell/providers/), copies of
+  the upstream 0.1.12 examples. The OpenRouter copy points `binaries` at
+  `/opt/opencode/bin/opencode`, the OpenCode 2 binary in this image; upstream's
+  `/usr/local/bin/opencode` is a symlink that OpenShell's policy matching
+  resolves to that path anyway.
+- **Providers.** `my-github` is created from `gh auth token`. `my-model`
+  was deleted when the profile moved to OpenCode 2's binary (the provider
+  stores the credential *and* the profile revision, so it has to be
+  re-created against the new profile). It needs `OPENROUTER_API_KEY`, which
+  the host does not have:
 
   ```bash
-  openshell provider create --name my-github --type github --from-existing
-  openshell provider create --name my-model  --type <profile> --from-existing
+  OPENROUTER_API_KEY=… openshell provider create --name my-model --type openrouter --from-existing
   ```
 
-- Set `providers: [my-github, my-model]` and `model.host` to the endpoint
-  OpenCode actually calls. Run `osw doctor`; expect no provider warnings.
-- Run `osw up <branch>` interactively, make a trivial change, and run
-  `/finish-development` from inside the sandbox.
+  That error (`no existing local credentials/config found for provider type
+  'openrouter'`) means the variable was unset *or empty* for the command; it
+  is not a missing profile. A dummy value creates the provider (checked, then
+  deleted), so the profile and `--from-existing` lookup are known good.
+  `openshell provider create --name my-model --type openrouter --credential
+  OPENROUTER_API_KEY` is the same lookup with a clearer error when the
+  variable is empty.
+
+- **Doctor.** `osw doctor` checks `profiles` as well as `providers` and reports
+  gateway, providers, profiles and `agent.env_from` in one run.
+- **Still to do.** Create `my-model`, then run `osw up <branch>` interactively,
+  make a trivial change and run `/finish-development` inside the sandbox. The
+  push path depends on `my-github` plus the manifest's `git-receive-pack`
+  rule; the profile's `api.github.com` access stays read-only, which is enough
+  for `gh pr create`.
+
+### 5a. Bugs found on the first real session (fixed)
+
+A session on the durable gateway exposed a chain of `osw` bugs. All are fixed
+in `scripts/osw`; the sandbox then seeded, cloned, ran setup and started the
+agent.
+
+- **`sandbox exec` had no gateway.** `XDG_CONFIG_HOME` is unset on this host
+  (KDE uses `XDG_CONFIG_DIRS`), and `exec_in` passed only the variables that
+  were set, so every exec ran without it and the CLI answered "No active
+  gateway". `wait_ready` then retried for its full 300s against a sandbox that
+  was ready. The exec now always gets `XDG_CONFIG_HOME`, defaulted to
+  `~/.config`, where `gateway add` stored the gateway.
+- **A failed exec became `sandbox start`.** `start_if_needed` treated any
+  non-zero exec as "stopped" and started a sandbox Podman already had running,
+  which then sat in `Starting` until restarted. It now starts only when the
+  sandbox's phase is not `Ready`.
+- **`get_sandbox` confused "provisioning" with "absent".** `sandbox get`
+  answers an empty result for a name that is not listed, so `up` took the
+  attach path, skipped the seed and waited. It now lists names first, and `up`
+  creates the sandbox idempotently from the manifest's image before resuming
+  the checkout.
+- **Creating without `--from` gives the wrong image.** A bare
+  `sandbox create --name …` falls back to `nvcr.io/nvidia/base/ubuntu:24.04`,
+  which has no git, node or opencode: the clone failed with "git: command not
+  found" and nothing said the image was wrong. The resume create now passes
+  the same `--from`/`--policy`/`--env` as `up`.
+- **`attach` hid failures.** It discarded the agent's output and always printed
+  "sandbox is still running", so an agent that exited at once looked like a
+  hang. It now reports the exit code and output, and forwards `TERM` so the
+  TUI can draw.
+- **`attach` piped the TUI.** `exec_in` ran every command with
+  `capture_output=True`, the TTY attach included, so `openshell sandbox exec
+  --tty` saw a non-terminal, never went raw, and opencode drew into a pipe:
+  it was running (37 threads, no errors, no denies) and nothing reached the
+  screen, while Ctrl-C went to `osw` instead of opencode. `osw up` and
+  `osw shell` now inherit the terminal (`run(..., inherit_tty=True)`) and
+  treat Ctrl-C as a normal exit.
+- **The policy named symlinks, not binaries.** opencode starts and then talks
+  to `models.opencode.ai` (its model catalogue) and `registry.npmjs.org` (its
+  background plugin install). Both were denied: the policy matches the
+  kernel-resolved binary, and the rules only listed the symlinks. Fixed by
+  listing the resolved path; it no longer applies now the image ships
+  OpenCode 2 in `/opt/opencode`, but the rule stands.
+
+### 5b. The sandbox opens a shell, and OpenCode is 2.x
+
+Two changes to the same area, after a working session made them obvious:
+
+- **`osw up` opens a shell, not the agent.** `agent.command` is now
+  `["bash", "-l"]`, from `/sandbox/repo`. opencode is just an app on `PATH`
+  (`oc`, with `opencode` as an alias) and you start it when you want it. The
+  shell and `osw check` no longer share a terminal with a TUI, and nothing
+  pretends to "attach" to a running agent. `osw shell <branch> --agent` runs
+  the manifest command instead.
+- **The image ships OpenCode 2.** `npm install -g opencode-ai` only ever
+  installs OpenCode 1; that package's npm `latest` is frozen at **1.19.6**,
+  which is why the agent was so old — not a stale image. The image now takes
+  `@opencode/cli-linux-<arch>` (pinned `OPENCODE_VERSION=2.5.1`) into
+  `/opt/opencode` and installs bun (`BUN_VERSION`) beside it, which OpenCode 2
+  uses to fetch models and plugins.
+  - **`/opt` had to join `read_only`.** Landlock checks every path component;
+    without it every `oc` failed with "Permission denied".
+  - `model.binary`, the `opencode_models`/`model_api` binaries and the
+    OpenRouter profile now name `/opt/opencode/bin/opencode`; `npm_registry`
+    allows `/usr/local/bin/bun`.
+  - `my-model` was re-created from the new profile revision and still needs
+    `OPENROUTER_API_KEY`.
+
+Verified on the rebuilt image: `oc --version` is `opencode v2.5.1`, bun
+1.4.5, git 2.47.3; a fresh sandbox seeds, clones, runs setup, and `oc` opens
+the TUI at `/sandbox/repo` with no `DENIED` lines and no errors in its log.
+The OpenRouter call itself is still unproven.
+
+Two more findings from the same session:
+
+- **npm's audit POST was denied.** npm's background audit call, `POST
+  registry.npmjs.org/-/npm/v1/security/advisories/bulk`, was the last silent
+  retry. `access: read-only` expands to GET/HEAD/OPTIONS only, so
+  `npm_registry` spells the rules out and adds that one POST (kept: the image
+  still has npm).
+- **The git credential helper was configured twice.** `gh auth setup-git`
+  writes `credential.https://github.com.helper`, and the fallback helper
+  `osw` adds used a plain `git config`, which git refuses over multiple values
+  ("cannot overwrite multiple values with a single value"). It now uses
+  `--replace-all`.
+
+Not durable across reboot: the gateway has no systemd unit yet; run
+`scripts/osw-gateway start` after a reboot (item 6 territory, with Redis).
 
 ### 6. Redis durability
 
@@ -579,7 +805,8 @@ the cache and `redis-cli dbsize` should stay non-zero across a restart.
   any behavior that changed, and open the PR.
 
 Current files for this work: `openshell.yaml`, `.openshell/agent.Dockerfile`,
-`scripts/osw`, this document, plus the `.gitignore`/`AGENTS.md` entries. The
-agent image is `myapps-agent:dev`; it is built on `rust:1-trixie` for the Make
-4.4.1 workaround and includes sccache 0.15.0.
+`.openshell/providers/`, `scripts/osw`, `scripts/osw-gateway`, this document,
+plus the `.gitignore`/`AGENTS.md` entries. The
+agent image is `localhost/myapps-agent:dev`; it is built on `rust:1-trixie` for
+the Make 4.4.1 workaround, includes sccache 0.15.0, OpenCode 2 (`oc`) and bun.
 
