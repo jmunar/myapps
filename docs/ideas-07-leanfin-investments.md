@@ -62,11 +62,20 @@ counts as a flow. Buying shares with cash already in the account, a dividend
 landing in it, a fund switch *inside* Indexa, a price move: all of these change
 the value without crossing the boundary, so they are part of the gain.
 
+**A withdrawal's amount is gross**: what left the account, before tax. The bank
+receives the amount minus the tax. Withdraw 1,000 with 40 withheld and the bank
+shows +960; the flow is −1,000 with tax 40, never −960. The form labels the
+field that way ("Withdrawn from the account, before tax"), and the schema
+refuses a tax on a deposit or a tax larger than the withdrawal.
+
 ### The identity
 
 For a window `(a, b]` (dates after `a`, up to and including `b`), with `V(d)`
 the value of an account on `d` (last entry on or before `d`, as in the Balance
-tab) and `B(d)` a bank balance:
+tab) and `B(d)` a bank balance. **The engine never filters on `archived`**:
+every bank account and every tracked investment account contributes for as
+long as it has data, so archiving only hides an account from lists and a
+closed year cannot change when an account is later archived.
 
 ```
 G_acc  = V(b) − V(a) − Σ flows(a, b]            investment gain of one account
@@ -118,22 +127,41 @@ the value already contains them.
   matches the bank-side outflow it caused.
 - **Manual account:** you pick it when you opt the account in, defaulting to
   the last entry before 1 January, so "this year" works at once. Last year can
-  be filled in later by moving the date back and adding that year's flows. An
-  account opened *during* the tracked period is tracked from the day before
-  its first entry, and its first value is recorded as a deposit.
-- **The split needs every account tracked.** The Savings card splits only
-  from the *latest* tracked-since date among the tracked accounts, because
-  before it some deposits are unknown and would read as costs. Earlier months
-  show the change in balances, unsplit. With the defaults this never touches
-  the current year.
+  be filled in later by moving the date back and adding that year's flows.
+  When there is no entry on or before the date, the app cannot tell an account
+  *opened* this year from one you only *started typing into LeanFin* this year,
+  so it asks: "Was this account funded from your bank after this date?" Yes:
+  tracked from the day before its first entry, and that first value is
+  recorded as a deposit. No: the first entry is the baseline and no flow is
+  written. Guessing would count an existing 10,000 account added in March as
+  10,000 of earnings.
+- **Bank account:** the same rule, without the question. Its first known
+  balance (including whatever the sync could walk back from its transactions)
+  is its baseline, and what happened before is not seen. Otherwise an account
+  linked in March with 5,000 in it would add 5,000 of earnings in March.
+- **The split starts where nothing is hidden.** Before an account's baseline
+  its deposits and spending are unknown, and would read as costs or earnings.
+  So the Savings card splits only from the *latest* baseline date among
+  accounts whose baseline value is **above zero**: an account that held nothing
+  at its baseline (a new Indexa account, one opened with a deposit) cannot be
+  hiding earlier activity, and does not move the start. Earlier months show
+  the change in balances, unsplit. With the defaults this does not affect the
+  current year, and linking a new account does not take months away.
 
 ## Proposed UX
 
 ### Invest tab (`/leanfin/invest`)
 
 A new nav item after Balance. One year at a time, `◀ 2026 ▶` (buttons, so
-the nav swipe is not involved), month buckets. The running month is labelled
-as partial.
+the nav swipe is not involved), month buckets.
+
+**The current year ends where the slowest manual account does.** Bank and
+Indexa data are live and manual balances arrive once a month, so on 12 December
+a deposit made on the 5th would show as a cost with no gain until the funds
+account is updated. The window therefore ends at the *oldest last entry among
+the tracked manual accounts that are not archived*, and the card says so: "as of 30 Nov, waiting for
+'Funds'". Bank and Indexa data after that date are not used by this tab yet
+(the Balance tab still shows them). Closed years are unaffected.
 
 1. **Savings card.** The year's savings as the headline, with three figures
    under it: earnings − costs, investment gain, tax on withdrawals. Below, a
@@ -143,16 +171,20 @@ as partial.
 2. **By account.** One row per tracked account: value, invested to date,
    gain this year, return this year, and gain since tracking began. A
    `table-cards` table, so it collapses to cards on a phone.
-3. **Invested vs value.** A stacked area for one account (a dropdown, "All"
-   by default): invested capital underneath, gain on top, so the top edge is
-   the value. A gain below zero cuts into the invested band. Beside it, the
-   monthly gain per account as bars, and the monthly return.
+3. **Invested vs value.** For one account (a dropdown, "All" by default):
+   invested capital as a filled area and the value as a line over it. The gap
+   between them is the gain, in either direction. They are deliberately not
+   stacked: Chart.js stacks only values of the same sign, so a gain below zero
+   would be drawn from the axis instead of cutting into the invested band,
+   exactly in the periods this view is for. Beside it, the monthly gain per
+   account as bars, and the monthly return.
 4. **Money moved.** The year's flows, newest first, with add and delete for
    manual ones. Indexa's, once synced, are shown read-only.
 
-An Indexa or investment-category account that is not tracked yet is listed
-with a "Start tracking" button, because deposits to an untracked account read
-as costs (see the limits below). A tracked manual account that gained a lot
+An Indexa, investment-category or crypto account that is not tracked yet is
+listed with a "Start tracking" button, because deposits to an untracked account
+read as costs (see the limits below); any other manual account can opt in from
+its own menu. A tracked manual account that gained a lot
 but has no money moved this year says so, which is the quickest way to spot a
 forgotten deposit.
 
@@ -161,11 +193,19 @@ forgotten deposit.
 The monthly **Update value** form gets two optional fields under the value:
 
 - **Deposited (+) or withdrawn (−) since the last entry**, saved as a flow
-  dated on the same as-of date as the balance.
+  dated on the same as-of date as the balance. A withdrawal is the amount
+  that left the account, before tax.
 - **Tax withheld**, shown only when the amount is negative.
 
 Leave them empty and nothing is recorded, so the monthly routine is the same
-as today plus one number when money moved. When the real date matters (a
+as today plus one number when money moved.
+
+Saving the form is **idempotent per date**, like the balance it sits next to:
+the flow is written in the same transaction as the snapshot (both or neither),
+as the one `form` flow of that account and date, and submitting the same date
+again replaces it. The fields are pre-filled with what that date already holds,
+and emptying them removes the flow. So a double tap, or a corrected typo,
+cannot double a deposit. When the real date matters (a
 deposit made on the 5th, or one that crosses a month end), add it from the
 Invest tab's "Money moved" card with its own date instead. A fund-to-fund
 *traspaso* is entered as a withdrawal on one account and a deposit on the
@@ -181,7 +221,10 @@ lands in the next one.
 
 Nothing to type. Linking an account sets *tracked since* to the day before its
 first valuation and backfills its flows from the history that is already
-fetched for the balance backfill. The daily sync keeps them current.
+fetched for the balance backfill. The daily sync **reconciles** flows from
+`/performance` rather than recording one day's worth: the upsert by day is
+safe to repeat, so a run that was missed heals at the next one instead of
+leaving a deposit behind as fake gain (see the open question below).
 
 ### Phone
 
@@ -215,7 +258,7 @@ for it: dividends land as cash inside the account, buying and selling inside
 it are not flows, and the gain is total return. What would recording events
 (buy, sell, dividend, fee) add?
 
-| | Flows only (v1) | + dividends and fees | + trades and prices |
+| | Flows only (v1) | + dividends | + trades and prices |
 | --- | --- | --- | --- |
 | Gain per month and year (Q1, Q2) | exact | exact | exact |
 | Price change *vs* dividends | one number | **split** | split |
@@ -223,7 +266,7 @@ it are not flows, and the gain is total return. What would recording events
 | Result per holding, allocation | no | no | yes, needs prices |
 | Replaces the monthly balance | no | no | only with a price feed |
 | Help with the tax return | no | dividend total | gains by FIFO lot |
-| Typing | 1 number + deposits | + 1 or 2 numbers a month | every trade, or a broker CSV |
+| Typing | 1 number + deposits | + 1 number a month (dividends received) | every trade, or a broker CSV |
 
 **What the split is worth.** In a year when prices fall 400 and dividends pay
 1,000, flows-only says "investments +600". Whether that is "improvement in
@@ -243,8 +286,8 @@ holding is more work than typing one balance. The broker's annual report
 normally already has the realised gains for the tax return, so LeanFin would
 not be the source of truth.
 
-**Recommendation.** Ship flows (v1). Then add dividends and fees as the first
-events, only on accounts that want them. Hold trades and prices until a
+**Recommendation.** Ship flows (v1). Then add dividends as the first event,
+only on accounts that want them. Hold trades and prices until a
 broker CSV and a price source exist and the v1 tab has proved it is read.
 
 ## Data model
@@ -266,16 +309,23 @@ CREATE TABLE leanfin_investment_flows (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL REFERENCES leanfin_accounts(id) ON DELETE CASCADE,
     date       TEXT    NOT NULL,             -- YYYY-MM-DD
-    amount     REAL    NOT NULL CHECK (amount <> 0),  -- + into the account, − out
-    tax        REAL    NOT NULL DEFAULT 0 CHECK (tax >= 0),
-    source     TEXT    NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'indexa')),
+    amount     REAL    NOT NULL CHECK (amount <> 0),  -- + into, − out; gross
+    -- Withheld on a withdrawal only, and never more than what left the account.
+    tax        REAL    NOT NULL DEFAULT 0
+               CHECK (tax = 0 OR (amount < 0 AND tax <= -amount)),
+    -- 'manual': the Money moved card, any number per day.
+    -- 'form':   the Update value form, one per account and date.
+    -- 'indexa': reconciled from the API, one per account and date.
+    source     TEXT    NOT NULL DEFAULT 'manual'
+               CHECK (source IN ('manual', 'form', 'indexa')),
     note       TEXT
 );
 CREATE INDEX idx_investment_flows_account_date
     ON leanfin_investment_flows(account_id, date);
--- Re-syncing the same Indexa day replaces it instead of duplicating it.
-CREATE UNIQUE INDEX idx_investment_flows_indexa_day
-    ON leanfin_investment_flows(account_id, date) WHERE source = 'indexa';
+-- Saving the same form date, or reconciling the same Indexa day, replaces the
+-- row instead of adding a second one.
+CREATE UNIQUE INDEX idx_investment_flows_one_per_day
+    ON leanfin_investment_flows(account_id, date, source) WHERE source <> 'manual';
 ```
 
 Money is `REAL`, like every other amount in LeanFin; sums are rounded to cents
@@ -293,7 +343,8 @@ nothing held in memory beyond a request.
   (values, flows, bank balances in; per-month gain, return and savings split
   out) so the identity and Modified Dietz are unit-tested without a database.
   A thin async layer loads the series with the existing `get_balance_series`.
-  Accounts that are not `EUR`, not owned by the user or archived are skipped.
+  Accounts that are not `EUR` or not owned by the user are skipped. Archived
+  ones are **not** (see [the identity](#the-identity)).
 - `invest.rs` (routes): the page, a `/invest/data` JSON endpoint behind
   `call_script` like Balance, and the flow create and delete handlers. Every
   handler checks that the account belongs to the user and is tracked, since an
@@ -309,20 +360,28 @@ nothing held in memory beyond a request.
 - New strings go in `i18n.rs`, EN and ES.
 - Indexa: `PortfolioPoint` keeps `inflows`, `outflows`, `tax_outflows`;
   `backfill_indexa_history` writes flows and `tracked_since`; the daily sync
-  writes the day's flow.
+  reconciles flows from `/performance`. `get_performance` stores every response
+  in `leanfin_api_payloads` today, which for a call made daily would keep a
+  whole valuation history per account per day for 120 days on a 4 GB machine,
+  so the reconcile call skips `save_payload` (the response has no personal
+  data; `/portfolio` stays logged as it is).
 
 ## Failure modes and limits
 
 | Situation | What happens |
 | --- | --- |
 | A deposit is forgotten | It counts as gain, and earnings − costs is lower by the same amount. A month with a large return and no flow is the tell; the later suggestions from bank transfers are the real fix |
-| A deposit is entered twice | The opposite error, same size |
+| A deposit is entered twice | The opposite error, same size. The form cannot cause it (saving a date replaces its flow); only a "Money moved" entry for a deposit the form already holds can |
+| A tracked account is archived (a fund emptied by a *traspaso*, say) | Nothing changes: the engine does not filter on `archived`, so closed years keep their numbers |
+| A bank account is linked mid-year | Its first known balance is its baseline; the earlier months are unsplit if it already held money (see "the split starts where nothing is hidden") |
+| It is mid-month and a manual account is not yet updated | The tab ends at that account's last entry and says so, instead of showing the recent deposit as a cost |
 | A *traspaso* in transit across a month end (a few days) | Enter each leg on the day it shows in that account's balance. Earnings − costs dips by the amount for that month and recovers the next; the year is unaffected |
 | Bank and provider disagree on the date of a transfer by a day or two | The amount can sit in the neighbouring month; a year total is unaffected |
 | Balance typed a few days late with the wrong as-of date | The month's gain lands in the next month: see "the date of an entry" above |
-| An investment account is not tracked | Deposits to it leave the bank and are not flows, so they read as costs. The tab lists untracked Indexa and investment-category accounts with a "Start tracking" button |
+| An investment account is not tracked | Deposits to it leave the bank and are not flows, so they read as costs. The tab lists untracked Indexa, investment-category and crypto accounts with a "Start tracking" button |
 | A tracked account in a non-EUR currency | Skipped, like the aggregated balance, so its deposits read as costs too |
-| Indexa unreachable | The tab shows what it has; a later sync fills the gap (see the open question below) |
+| Indexa unreachable, or a daily run missed | The value gap heals by carry-forward. The flow gap heals too, because the next run reconciles from `/performance` instead of recording only that day |
+| A taxed withdrawal on Indexa before phase 0 has seen one | Its tax is left at 0 rather than guessed (see the open question below); the gain is overstated by the tax until it is checked |
 | Tracking is stopped on an account | Its flows stay; tracking again restores the view |
 
 ## Alternatives considered
@@ -358,12 +417,26 @@ nothing held in memory beyond a request.
   would put a month of gain in whichever day you typed it.
 - **Every investment account's baseline is explicit**, never inferred from
   "the first flow", because a month with no deposit is legitimate.
+- **Archiving never rewrites history.** The engine keeps archived accounts in
+  every window; archiving only hides them from lists.
+- **Indexa flows are reconciled, not recorded.** A `/portfolio` call returns
+  one day, so a missed run would lose that day's flow for good and turn a
+  deposit into fake gain. The daily sync reads `/performance` and upserts by
+  day, which makes every run repair the ones before it.
 
-Open question for phase 0: whether Indexa's `inflows`, `outflows` and
-`tax_outflows` are the day's amounts or running totals. If the day's, the
-daily `/portfolio` call is enough. If running totals, the daily sync should
-call `/performance` (one call per account per day) and upsert the last week of
-flows, which also repairs a missed cron run.
+Open questions for phase 0, which settle *how* the reconcile reads the
+payload, not whether it is needed:
+
+- Are `inflows`, `outflows` and `tax_outflows` the day's amounts or running
+  totals? If running totals, the day's flow is the difference between
+  consecutive days (or the change in `return.net_amounts`).
+- Does `outflows` already include `tax_outflows`? That decides whether the
+  withdrawal's gross amount is `outflows` or `outflows + tax_outflows`. It can
+  only be measured on a withdrawal, and the stored payloads (120 days) may hold
+  none; until one is seen the parser records `outflows` with tax 0 and the
+  first taxed withdrawal gets checked by hand.
+- How big is a `/performance` response for your oldest account? If it is large
+  the reconcile could read only the last 30 days after the first backfill.
 
 ## Implementation plan
 
@@ -373,7 +446,9 @@ Each phase ships on its own and is useful without the next one.
    days) compare `inflows`, `outflows` and `tax_outflows` on consecutive days
    with a known deposit; fetch one `/performance` and compare
    `return.net_amounts` with the daily figures and `return.pl` with the gain
-   the identity would give. This decides how the daily sync records flows.
+   the identity would give; look for a withdrawal to see whether `outflows`
+   includes the tax, and note the response size. This decides how the
+   reconcile reads the payload.
 1. **Engine, tables, Invest tab, manual flows.** The migration; `services::invest`
    with unit tests; the tab (savings card, by-account table, invested-vs-value
    chart, money-moved list); opt-in with *tracked since*; the two fields on
@@ -381,21 +456,37 @@ Each phase ships on its own and is useful without the next one.
    Indexa's flows typed by hand. Integration tests: the tab renders for a
    seeded user; another user's account and flow ids are refused (404, not a
    silent empty page); names and notes are escaped; amount, date and tax
-   validation; the script's data attributes are rendered. The engine tests pin
-   the worked example above to the cent, a window straddling *tracked since*,
-   a flow on the baseline date, a non-EUR account, and an emptied account.
+   validation (including tax on a deposit and tax above the withdrawal); saving
+   the Update value form twice for one date leaves one flow, and a failing
+   flow insert leaves no new snapshot; the script's data attributes are
+   rendered. The engine tests pin the worked example above to the cent, a
+   window straddling *tracked since*, a flow on the baseline date, a non-EUR
+   account, an emptied account, an archived tracked account in the year before
+   it was archived, a bank account that appears mid-window, an account opened
+   in July (the split must still cover January to June), an existing account
+   added in March (the answer "no" must write no flow), and the current year
+   ending at the oldest manual entry.
 2. **Indexa flows.** Parse the extra fields, backfill flows and
-   *tracked since* at link time, record them in the daily sync (as phase 0
-   decides). For an account already tracked by hand in phase 1, a one-off
+   *tracked since* at link time, reconcile them in the daily sync from
+   `/performance` without logging its body (as phase 0 decides). For an
+   account already tracked by hand in phase 1, a one-off
    step swaps its hand-typed flows for Indexa's, and shows where the two
    disagreed first, so nothing is counted twice and the typing doubles as a
    check on the parser.
 3. **Deposit suggestions.** A rule (pattern on description or counterparty →
    investment account) suggests a flow for each matching bank transaction, shown
    as pending and written only on confirm, like label suggestions: a sync never
-   records money behind your back. Removes most manual typing.
-4. **Dividends and fees as events** on opted-in manual accounts: the three-way
-   split in the Savings card.
+   records money behind your back. Removes most manual typing. By then most
+   deposits already have a flow, typed on the form with the balance's date
+   while the bank transaction has its real one, so a transaction is **not
+   suggested** when that account holds a flow of the same amount in the same or
+   the adjacent month; the pending item offers to re-date that flow to the
+   bank's date instead. Otherwise turning suggestions on would double every
+   month already filled in.
+4. **Dividends as an event** on opted-in manual accounts: the three-way split
+   in the Savings card. Fees are not a separate input: one charged inside the
+   account is already part of the price change, and one paid from the bank is
+   already a cost.
 5. **Later, if wanted:** trades via a broker CSV, a price source, and cost
    basis through *traspasos* for a "net if cashed out" figure. Not started
    until phase 1 has been used for a few months.
