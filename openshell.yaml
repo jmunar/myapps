@@ -77,10 +77,11 @@ agent:
 # The provider profiles are imported once (see docs/openshell.md):
 #   my-github  → github profile,     GITHUB_TOKEN, clone + repo-scoped push
 #   my-model   → openrouter profile, OPENROUTER_API_KEY, openrouter.ai
-providers: [my-github, my-model]
+#   my-claude  → anthropic profile,  CLAUDE_CODE_OAUTH_TOKEN, api.anthropic.com + platform.claude.com
+providers: [my-github, my-model, my-claude]
 # Provider profiles this manifest's providers are created from, imported once
 # per gateway from `.openshell/providers/`; `osw doctor` checks they are there.
-profiles: [github, openrouter]
+profiles: [github, openrouter, anthropic]
 
 # Host + binary used for the model endpoint rule. Change the host to match
 # your OpenCode provider (e.g. api.anthropic.com, openrouter.ai, api.openai.com).
@@ -209,8 +210,10 @@ policy:
       binaries:
         - path: /usr/bin/node
         - path: /usr/local/bin/node
-        # OpenCode 2 fetches its own plugins through bun, not npm.
         - path: /usr/local/bin/bun
+        # OpenCode 2 fetches the npm plugins named in opencode.json with its
+        # own binary; without this they silently fail to load.
+        - path: /opt/opencode/bin/opencode
 
     opencode_models:
       name: opencode-models
