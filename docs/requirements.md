@@ -233,8 +233,10 @@ visibility into spending patterns.
 
 - Agent sessions can run in an OpenShell sandbox with its own checkout,
   toolchain and scoped capabilities, no host home directory, and no open
-  network: `osw up <branch>` creates or resumes one per branch. See
-  [openshell.md](openshell.md).
+  network: `osw up <branch>` creates or resumes one per branch. OpenCode
+  (OpenRouter) and Claude Code (Claude subscription) are both installed and
+  preconfigured, with their credentials held by OpenShell providers outside
+  the sandbox. See [openshell.md](openshell.md).
 
 ### Deployment
 
