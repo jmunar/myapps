@@ -61,7 +61,7 @@ openshell sandbox connect <name> --editor vscode
    `image.ref` — see [Image builder](#image-builder).
 3. Provider instances for the model and GitHub. Providers keep the real
    credential outside the sandbox; the agent sees an opaque placeholder.
-   OpenShell 0.1.12 ships no provider profiles, so the two this repo needs
+   OpenShell 0.1.12 ships no provider profiles, so the three this repo needs
    live in [`.openshell/providers/`](../.openshell/providers/) and are
    imported once per gateway:
 
@@ -80,6 +80,8 @@ openshell profile lint   -f .openshell/providers/github.yaml
 openshell profile import -f .openshell/providers/github.yaml --global
 openshell profile lint   -f .openshell/providers/openrouter.yaml
 openshell profile import -f .openshell/providers/openrouter.yaml --global
+openshell profile lint   -f .openshell/providers/anthropic.yaml
+openshell profile import -f .openshell/providers/anthropic.yaml --global
 
 # Providers. `--from-existing` reads the env var the profile names, so it has
 # to be set *for this command*: an exported empty value is the same error as
@@ -88,15 +90,60 @@ OPENROUTER_API_KEY="$(pass show openrouter)" \
   openshell provider create --name my-model --type openrouter --from-existing
 GITHUB_TOKEN=$(gh auth token) \
   openshell provider create --name my-github --type github --from-existing
+# Claude Code on a subscription: `claude setup-token` (on the host) prints a
+# year-long OAuth token. Paste it at the prompt; nothing is echoed.
+read -rs CLAUDE_CODE_OAUTH_TOKEN
+CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" \
+  openshell provider create --name my-claude --type anthropic --from-existing --global-profile
+unset CLAUDE_CODE_OAUTH_TOKEN
 ```
+
+The gateway stores provider credentials in its own database,
+`~/.local/share/osw-gateway/state/openshell.db`; treat that directory, and any
+backup of it, as holding the tokens.
 
 The `openrouter.yaml` here differs from upstream in one line: `binaries` is
 `/opt/opencode/bin/opencode`, the OpenCode 2 binary the image installs (reached
 as `oc` / `opencode` through `/usr/local/bin`). A profile that names a path
 missing from the image matches nothing, and the model request is denied.
 
-`openshell.yaml` already lists `providers: [my-github, my-model]` and
-`profiles: [github, openrouter]`; `osw doctor` reports each provider and each
+`anthropic.yaml` binds the token to `/opt/claude/bin/claude`, where the image
+installs Claude Code (read only, so it cannot be swapped for another binary and
+does not self-update; bump `CLAUDE_VERSION` in the Dockerfile instead). Start it
+with `claude` in the sandbox shell. It needs `platform.claude.com` as well as
+`api.anthropic.com` (the account check at startup); without it, it stops at
+"Unable to connect to Anthropic services".
+
+Claude Code's preferences are baked into the image, so a new sandbox starts
+with no setup: [`.openshell/claude/settings.json`](../.openshell/claude/settings.json)
+sets the theme and lists marketplaces (`extraKnownMarketplaces`, GitHub sources)
+and plugins (`enabledPlugins`), which the build installs; the build also marks
+onboarding done and `/sandbox/repo` trusted. Plugins are installed at build time
+because the sandbox's git may only reach this repo. Edit the file and
+`osw up --rebuild` to change them; to update an installed plugin without
+editing it, build with `podman build --no-cache` (a rebuild reuses the cached
+install layer).
+
+OpenCode's defaults (model, plugins) are baked in the same way from
+[`.openshell/opencode/opencode.json`](../.openshell/opencode/opencode.json).
+Its plugins are not installed at build time: OpenCode fetches them from npm on
+first start with its own binary, which is why `npm_registry` lists
+`/opt/opencode/bin/opencode`. A failed fetch is remembered by the running
+OpenCode server (`oc plugin list` shows the plugin with no version); fix the
+cause, then `oc reload`.
+
+To change a profile that is already imported, `import` refuses ("already
+exists") and `update` wants the live `resource_version` in the file. Running
+sandboxes pick up the change without a restart:
+
+```bash
+rv=$(openshell profile export anthropic --global | grep -oP 'resource_version:\s*\K\d+')
+{ echo "resource_version: $rv"; cat .openshell/providers/anthropic.yaml; } > /tmp/anthropic.yaml
+openshell profile update anthropic --file /tmp/anthropic.yaml --global
+```
+
+`openshell.yaml` already lists `providers: [my-github, my-model, my-claude]` and
+`profiles: [github, openrouter, anthropic]`; `osw doctor` reports each provider and each
 profile as `ok` or `MISSING`. `model.host` is `openrouter.ai`, the endpoint
 OpenCode's OpenRouter provider calls; the imported profile contributes the
 same endpoint, so the manifest's `model_api` rule is redundant and may be

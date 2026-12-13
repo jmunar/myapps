@@ -81,10 +81,50 @@ RUN arch="$(uname -m)" \
  && install -m 0755 "/tmp/bun/bun-linux-${arch}/bun" /usr/local/bin/bun \
  && rm -rf /tmp/bun.zip /tmp/bun
 
+# Claude Code, the native binary, pinned like OpenCode. It lives under /opt (read
+# only in the sandbox), not ~/.local: the anthropic provider profile binds the
+# credential to this path, and a binary the agent could overwrite would make
+# that binding meaningless. Read only also means no self-update, and the
+# non-essential traffic (telemetry, error reports) would only hit denied hosts.
+ARG CLAUDE_VERSION=2.1.346
+RUN export HOME=/root \
+ && curl -fsSL https://claude.ai/install.sh | bash -s "${CLAUDE_VERSION}" \
+ && mkdir -p /opt/claude/bin \
+ && install -m 0755 "$(readlink -f /root/.local/bin/claude)" /opt/claude/bin/claude \
+ && ln -s /opt/claude/bin/claude /usr/local/bin/claude \
+ && rm -rf /root/.local /root/.claude /root/.claude.json \
+ && /opt/claude/bin/claude --version
+ENV DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
 RUN mkdir -p /sandbox /home/sandbox/.cargo \
  && chown -R sandbox:sandbox /sandbox /home/sandbox
 
 WORKDIR /sandbox
 USER sandbox
+
+# Claude Code preferences, so a new sandbox starts ready: theme and plugins in
+# claude/settings.json, onboarding done and the checkout trusted in
+# ~/.claude.json. Plugins are installed here because the sandbox policy lets
+# git reach only this repo on GitHub; edit settings.json and rebuild
+# (`osw up --rebuild`) to add one. A rebuild with an unchanged settings.json
+# reuses this cached layer, so updating a plugin needs `podman build --no-cache`.
+# `/sandbox/repo` below must match `workspace:` in openshell.yaml.
+COPY --chown=sandbox:sandbox claude/settings.json /home/sandbox/.claude/settings.json
+# shortcut: only `github` marketplace sources are added; handle other source types when one is needed.
+RUN jq -r '.extraKnownMarketplaces[].source.repo' ~/.claude/settings.json | while read -r repo; do \
+      claude plugin marketplace add "$repo" || exit 1; \
+    done \
+ && jq -r '.enabledPlugins | keys[]' ~/.claude/settings.json | while read -r plugin; do \
+      claude plugin install "$plugin" || exit 1; \
+    done \
+ && f=~/.claude.json && { [ -f "$f" ] || echo '{}' > "$f"; } \
+ && jq 'del(.userID, .machineID, .firstStartTime) | .hasCompletedOnboarding = true | .projects["/sandbox/repo"].hasTrustDialogAccepted = true' "$f" > "$f.tmp" \
+ && mv "$f.tmp" "$f"
+
+# OpenCode defaults (model, plugins). OpenCode fetches the plugins from npm
+# itself on first start (the `npm_registry` rule lists its binary), so nothing
+# is installed here.
+COPY --chown=sandbox:sandbox opencode/opencode.json /home/sandbox/.config/opencode/opencode.json
 
 CMD ["sleep", "infinity"]
