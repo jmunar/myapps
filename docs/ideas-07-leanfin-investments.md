@@ -45,6 +45,7 @@ and deferred.
 | `balance::get_balance_series` | Daily series per account: bank accounts walked from transactions, every other type carried forward from the last entry | Source of both the bank balance and the carried-forward investment value |
 | `balance::get_aggregated_balance_series` | Sums **every** non-archived EUR account, including a car or a loan | Not usable for savings: it mixes in assets that are not savings, and cannot tell a deposit from a gain. The Invest tab sums bank accounts plus *tracked* investment accounts only |
 | `accounts::record_manual_value` | The "Update value" form upserts the day's `MANUAL` snapshot | Gains an optional "money moved" field |
+| `csv_import::import_csv_balances` | A second way to write `MANUAL` snapshots, for any dates, via `/leanfin/accounts/manual/{id}/import-csv` | Stays values-only, so on a tracked account every deposit in the imported months would read as gain. Its success page says so ("N values imported, no money moved recorded") and links to the Money moved card |
 | `indexa::PortfolioPoint` | Reads `date` and `total_amount` from `/performance` and discards the rest | The payload also carries `inflows`, `outflows` and `tax_outflows` (see the fixture in `services/indexa.rs`). `Returns` already parses `investment`, `pl` and `net_amounts` |
 | `period` | Windows of whole days, weeks or months | A calendar year in month buckets is a small addition (manual balances arrive monthly, so day and week buckets would be misleading) |
 | `asset_category` | A badge on manual accounts | Stays a badge. "Is an investment account" becomes its own table |
@@ -114,7 +115,13 @@ earnings in every later window. Two rules close that:
   the import brings it to 0 once the account is emptied. The message is its own
   EN/ES string, because the banner `archive_account` shows today is fixed to
   "unallocated transactions". Archiving never writes a flow, so a flow always
-  comes from the form, the Money moved card or Indexa.
+  comes from the form, the Money moved card or Indexa. **One exception, built
+  only if phase 0 shows that Indexa answers a closed account with an error:** an
+  Indexa account whose last import failed gets the bank confirmation (final
+  balance 0, a date), which also writes one withdrawal flow of its last value, tax
+  0, on that date, in the same transaction. The account cannot close itself and
+  is archived, so no import will count the flow twice. Any gain since the last
+  import reads as earnings, and any tax as a cost, which the confirmation says.
 
 Any other account (a car, a loan, a property, an untracked one) archives in one
 click, as today, and the existing refusal for unallocated transactions is
@@ -332,7 +339,8 @@ lands in the next one. Because people write a month-end balance in the first
 days of the next month, the default date is today **except in the first five
 days of a month, when it is the last day of the previous one**, and it stays
 editable. The server computes it (a pure `default_entry_date(today)` over
-`chrono::Local`, unit-tested for 3 March, 6 March and a leap day) and renders it
+`chrono::Local`, unit-tested for 3 January (the previous 31 December), 5 March (the last day of
+February), 6 March (6 March) and a leap day) and renders it
 as the input's `value`, so today's inline script goes away: its
 `valueAsDate = new Date()` reads the UTC day, so between midnight and 01:00
 (02:00 in summer) in Spain the form already shows yesterday, and a rule built
@@ -485,8 +493,9 @@ nothing held in memory beyond a request.
 - `ops.rs`: `record_investment_flow`, `track_investment` and
   `untrack_investment` (the last two for manual accounts; the Indexa import
   creates its own row), called by both the handlers and the command bar ("deposited 500 into Funds"). `record_investment_flow` **refuses
-  a hand-typed flow on an Indexa account**, with no exception: its flows come
-  from the API, and the same deposit would be counted twice.
+  a hand-typed flow on an Indexa account**: its flows come from the API, and the
+  same deposit would be counted twice. The only exception is the closed-account
+  archive above, if it is built.
 - Handlers escape every string they print (account names, flow notes) with
   `components::html_escape`.
 - `static/invest.js` reads its base path and options from data attributes and
@@ -517,10 +526,12 @@ nothing held in memory beyond a request.
   deleted, and the text that says only `/portfolio` is called goes with them:
   the module comment in `indexa.rs`, the doc comment on `sync_indexa_account`,
   and the Indexa section of `docs/architecture.md` (endpoint table, payload
-  logging, sync diagram). `get_performance` stops calling `save_payload`: a
-  daily call would keep a whole valuation history per account per day for 120
-  days in `leanfin_api_payloads` on a 4 GB machine, so `/performance` bodies
-  are not logged.
+  logging, sync diagram). `get_performance` calls `save_payload` **only when the
+  status is an error or the parse fails**: a daily success would keep a whole
+  valuation history per account per day for 120 days in `leanfin_api_payloads`
+  on a 4 GB machine, but a failed import should leave its body to read. That
+  keeps `save_payload` and the `pool` and `account_id` parameters in use, so
+  clippy's `-D warnings` has nothing to flag after `get_portfolio` goes.
 
 ## Failure modes and limits
 
@@ -530,7 +541,7 @@ nothing held in memory beyond a request.
 | A deposit is entered twice | The opposite error, same size. Saving the form again for the same date replaces its flow, so only a deposit re-entered under a *different* date, or in "Money moved" as well as the form, can double; both show in the Money moved list |
 | A bank account is archived | If its latest value is not 0, archiving asks for confirmation and records a closing 0, because archiving stops its data and a frozen 5,000 would read as earnings forever. Once it is 0 nothing changes: the engine does not filter on `archived`, so closed years keep their numbers |
 | A tracked investment account is archived | Refused while its value is not 0: type 0 and the withdrawal in Update value first, or, for Indexa, let the import bring it to 0 |
-| A closed Indexa account that no longer answers | Its import fails and is notified; it keeps its last value and stays un-archived (archiving it is refused). **The numbers are wrong by that value**: the money that reached the bank reads as earnings in every later window, and nothing can be typed to fix it. Deleting the account only rewrites closed years. Phase 0 asks what Indexa returns for a closed account (zeros would make this row disappear) before any exit is designed |
+| A closed Indexa account that no longer answers | Its import fails and is notified, and it never gets another snapshot, so the cut date stays on its last day: **the tab stops advancing there and names the account** (later years show only the waiting note). Whether this can happen depends on what Indexa returns for a closed account (phase 0): with zeros the import reaches 0 and the row disappears. With an error, the archive confirmation accepts that account (below), which closes it and moves the cut date on |
 | A closed bank account is unarchived | Its closing 0 stays, and the balance it comes back with reads as earnings in the month of the first sync. Rare, and not handled |
 | A bank or tracked investment account is deleted | Delete cascades its snapshots, transactions and flows, so closed years that included it change. The confirmation for those accounts says so and points to archiving, which keeps the history |
 | A window with no bank data (before the first bank account was linked) | Only the change in balances, unsplit; the card says "no bank data before <date>" instead of calling an Indexa deposit earnings |
@@ -613,8 +624,9 @@ not whether it is needed:
   rows inside it.
 - What do `/performance` and the daily sync return for an emptied or closed
   Indexa account: zeros, a status, or an error? Only an error leaves the account
-  stuck at its last value (see the failure table), and only then does it need an
-  exit like the traspaso question's; with zeros the import reaches 0 by itself.
+  stuck at its last value and the tab stuck on its date (see the failure table),
+  and only then is the closed-account archive above built; with zeros the import
+  reaches 0 by itself.
 - Does a *traspaso* into or out of the Indexa account appear in `inflows` or
   `outflows`? Its Indexa leg can only come from the import, because a
   hand-typed flow on that account is refused; the other leg is typed on the
@@ -664,7 +676,9 @@ Each phase ships on its own and is useful without the next one.
    already holds a flow they leave it; a rejected tax returns an error and
    writes no snapshot; "Stop tracking" removes the row and the flows, after
    which the account archives in one click; the script's data
-   attributes are rendered; a hand-typed flow on an Indexa account is refused;
+   attributes are rendered; a hand-typed flow on an Indexa account is refused; the
+   CSV import's success page on a tracked account saying no money moved was
+   recorded;
    `default_entry_date`; the delete confirmation naming the rewrite for a bank
    or tracked account and not for a car. Archiving: a non-zero bank account
    closes with a 0 (or a typed final balance, frozen) written as an upsert and
