@@ -82,14 +82,17 @@ That only works if archiving does not freeze a value that is not 0, and today
 it can: the syncs read only `archived = 0` accounts and the Update value form
 opens only for them, so an account archived while it still holds 5,000 stays at
 5,000 forever, and the matching 5,000 that went to another account reads as
-earnings in every later window. So **a bank account or tracked investment
-account can be archived only when its latest value is 0**, using the
-`archive_error` banner that already refuses an account with unallocated
-transactions. A manual account needs a closing 0 entry; a bank or Indexa
-account needs one sync after it is emptied. Accounts archived before this
-ships are checked once: any whose last value is not 0 is listed on the tab with
-the date its data stops, and is cleared by unarchiving, syncing or entering the
-0, and archiving again.
+earnings in every later window. So **archiving an account whose latest value
+is not 0 records a closing 0**: the archive button opens a confirmation that
+states the current value and says that archiving records a final balance of 0
+as of today, to be confirmed only if the account really is empty. A value
+within 0.01 of 0 counts as 0, the tolerance the existing check already uses.
+It applies to bank, Indexa and manual accounts alike: only a manual account has
+a form to type a 0 into, and a closed bank account or a revoked Indexa token can
+no longer be synced to reach 0 by itself. The existing refusal for unallocated
+transactions is unchanged and keeps its own message. Accounts archived before
+this ships are checked once: any whose last value is not 0 is listed on the tab
+with the date its data stops and the same action, with the date editable.
 
 ```
 G_acc  = V(b) − V(a) − Σ flows(a, b]            investment gain of one account
@@ -124,11 +127,17 @@ Gain per period is in euros and exact. The percentage uses **Modified Dietz**
 per month, `r = G / (V(a) + Σ wᵢ·flowᵢ)` with `wᵢ` the fraction of the period
 left after the flow, and chains the months into a year as `Π(1+rᵢ) − 1`. That is
 the standard approximation when you know the flows but only month-end values,
-which is exactly your situation. If the denominator is not positive (an
-emptied account) the return shows "—" rather than a nonsense number. In the
-yearly chain a "—" month, one with no capital, **contributes a factor of 1**
-instead of making the whole year undefined, so an account opened in July still
-has a return for its first year, and so does one emptied in October.
+which is exactly your situation. The percentage is shown only when the capital
+at work (the denominator) is at least **a quarter of the month's closing
+capital** (`V(a) + Σ flows`); otherwise it shows "—" rather than a nonsense
+number. That covers an emptied account (the denominator is not positive) and a
+month where a large late deposit makes it tiny: 4,000 arriving on 28 July into
+an empty account, with 8 of gain by month end, would otherwise read 2.1% for a
+0.2% move. The floor is a fixed constant, to be revisited if real data is
+noisier. In the yearly chain a "—" month **contributes a factor of 1**, and a
+year in which every month is "—" shows "—", not 0.0%. So an account opened in
+July has a return for its first year from August on, and one emptied in October
+keeps its year.
 
 ### Tracking starts somewhere
 
@@ -172,8 +181,12 @@ the value already contains them.
   negative balance hides activity too) and whose baseline falls **on or before
   the window's last day**. An account that held nothing at its baseline (a new
   Indexa account, one opened with a deposit) cannot be hiding earlier activity
-  and does not move the start. An account whose baseline lies after the window
-  is simply not in it, as if untracked, so linking an account never changes a
+  and does not move the start. The split also **never starts before the
+  earliest bank baseline**: Indexa returns its whole history but a bank link
+  reaches back about 90 days, so a window with no bank account in it would show
+  an Indexa deposit as earnings. Such a window shows only the change in
+  balances, unsplit, and the card says "no bank data before 12 Mar". An account
+  whose baseline lies after the window is simply not in it, as if untracked, so linking an account never changes a
   year that closed before it. It does move the start inside the window that
   contains its baseline: link a bank account with 3,000 in it in September and
   this year is split only from its baseline, while last year keeps its split.
@@ -203,8 +216,11 @@ the bank but is not in the value yet, so it moves from one year's earnings −
 costs to the next. The label is the warning; the cure is a balance as of the
 edge (see [the date of an entry](#recording-money-moved-manual-accounts)).
 
-1. **Savings card.** The year's savings as the headline, with three figures
-   under it: earnings − costs, investment gain, tax on withdrawals. Below, a
+1. **Savings card.** The year's savings as the headline (the change in
+   balances over the whole year), with the split under it from the split
+   start: earnings − costs, investment gain, tax on withdrawals. When the split
+   starts inside the year a muted fourth line, "before 12 Jun, unsplit", holds
+   the rest, so the figures always add up to the headline. Below, a
    chart of monthly stacked bars (earnings − costs, gain, tax) with a line for
    cumulative savings. Tapping a month lists that month's gain per account
    and the flows behind it, as the Balance chart lists transactions.
@@ -242,7 +258,7 @@ as today plus one number when money moved.
 
 Saving the form is **idempotent per date**, like the balance it sits next to:
 the flow is written in the same transaction as the snapshot (both or neither),
-as the one `form` flow of that account and date, and a *filled* amount replaces
+as the one `form` flow of that account, date and direction, and a *filled* amount replaces
 the one already there. An **empty field leaves an existing flow alone**: it is
 never pre-filled, because the page cannot know which date will be picked (the
 date input is set to today by script), and treating "empty" as "delete" would
@@ -260,9 +276,15 @@ nothing marks them as special yet.
 on 2 March for the end of February should be dated 28 February, which the
 form already allows (back-dated entries are history). Otherwise a month's gain
 lands in the next one. Because people write a month-end balance in the first
-days of the next month, the form's default date is today **except in the first
-five days of a month, when it is the last day of the previous one**; it stays
-editable.
+days of the next month, the default date is today **except in the first five
+days of a month, when it is the last day of the previous one**, and it stays
+editable. The server computes it (a pure `default_entry_date(today)` over
+`chrono::Local`, unit-tested for 3 March, 6 March and a leap day) and renders it
+as the input's `value`, so today's inline script goes away: its `valueAsDate`
+reads the UTC day, and a rule built on it would show 27 February on 3 March in
+Spain, a bug no CI step would catch. Every manual account gets the server-side
+default, but only tracked accounts get the month-start rule, since only they
+are measured against month edges.
 
 ### Indexa
 
@@ -362,8 +384,8 @@ CREATE TABLE leanfin_investment_flows (
     tax        REAL    NOT NULL DEFAULT 0
                CHECK (tax >= 0 AND (tax = 0 OR (amount < 0 AND tax <= -amount))),
     -- 'manual': the Money moved card, any number per day.
-    -- 'form':   the Update value form, one per account and date.
-    -- 'indexa': reconciled from the API, one per account and date.
+    -- 'form':   the Update value form, one per account, date and direction.
+    -- 'indexa': reconciled from the API, one per account, date and direction.
     source     TEXT    NOT NULL DEFAULT 'manual'
                CHECK (source IN ('manual', 'form', 'indexa')),
     note       TEXT
@@ -371,9 +393,11 @@ CREATE TABLE leanfin_investment_flows (
 CREATE INDEX idx_investment_flows_account_date
     ON leanfin_investment_flows(account_id, date);
 -- Saving the same form date, or reconciling the same Indexa day, replaces the
--- row instead of adding a second one.
+-- row instead of adding a second one. A day with both an inflow and an outflow
+-- is two rows, so the tax CHECK holds for the outflow.
 CREATE UNIQUE INDEX idx_investment_flows_one_per_day
-    ON leanfin_investment_flows(account_id, date, source) WHERE source <> 'manual';
+    ON leanfin_investment_flows(account_id, date, source, (amount < 0))
+    WHERE source <> 'manual';
 ```
 
 Money is `REAL`, like every other amount in LeanFin; sums are rounded to cents
@@ -412,7 +436,9 @@ nothing held in memory beyond a request.
   in `leanfin_api_payloads` today, which for a call made daily would keep a
   whole valuation history per account per day for 120 days on a 4 GB machine,
   so the reconcile call skips `save_payload` (the response has no personal
-  data; `/portfolio` stays logged as it is).
+  data; `/portfolio` stays logged as it is). A refused or unparseable row is
+  logged and skipped, never aborting the loop, as `backfill_indexa_history`
+  does today.
 
 ## Failure modes and limits
 
@@ -420,7 +446,9 @@ nothing held in memory beyond a request.
 | --- | --- |
 | A deposit is forgotten | It counts as gain, and earnings − costs is lower by the same amount. A month with a large return and no flow is the tell; the later suggestions from bank transfers are the real fix |
 | A deposit is entered twice | The opposite error, same size. The form cannot cause it (saving a date replaces its flow); only a "Money moved" entry for a deposit the form already holds can |
-| A bank or tracked investment account is archived | Refused unless its latest value is 0, because archiving stops its data and a frozen 5,000 would read as earnings forever. Once it is 0 nothing changes: the engine does not filter on `archived`, so closed years keep their numbers |
+| A bank or tracked investment account is archived | If its latest value is not 0, archiving asks for confirmation and records a closing 0, because archiving stops its data and a frozen 5,000 would read as earnings forever. Once it is 0 nothing changes: the engine does not filter on `archived`, so closed years keep their numbers |
+| A bank or tracked investment account is deleted | Delete cascades its snapshots, transactions and flows, so closed years that included it change. The confirmation for those accounts says so and points to archiving, which keeps the history |
+| A window with no bank data (before the first bank account was linked) | Only the change in balances, unsplit; the card says "no bank data before <date>" instead of calling an Indexa deposit earnings |
 | A bank account is linked mid-year | Its baseline is its earliest snapshot or transaction. If it already held money, this year is split only from there, set by that account and named on the card; years that closed before it keep their split |
 | A manual entry is not dated on 31 Dec (or 1 Jan) and money moved after it | A deposit between the last entry and the year edge has left the bank but is not in the value, so it moves from one year to the next. The card names the account and its last entry date at each edge |
 | The Indexa history backfill failed when the account was linked | Tracking starts from the earliest date in `/performance`, and the reconcile upserts the missing snapshots, so the first month does not show the whole balance as gain |
@@ -469,8 +497,9 @@ nothing held in memory beyond a request.
 - **Every investment account's baseline is explicit**, never inferred from
   "the first flow", because a month with no deposit is legitimate.
 - **Archiving never rewrites history.** The engine keeps archived accounts in
-  every window; archiving only hides them from lists. To make that safe, a bank
-  or tracked investment account can only be archived at a value of 0.
+  every window; archiving only hides them from lists. To make that safe,
+  archiving a non-zero account records a closing 0 after a confirmation.
+  Deleting an account does rewrite history, so its confirmation says so.
 - **Indexa flows are reconciled, not recorded.** A `/portfolio` call returns
   one day, so a missed run would lose that day's flow for good and turn a
   deposit into fake gain. The daily sync reads `/performance` and upserts by
@@ -487,6 +516,8 @@ payload, not whether it is needed:
   only be measured on a withdrawal, and the stored payloads (120 days) may hold
   none; until one is seen the parser records `outflows` with tax 0 and the
   first taxed withdrawal gets checked by hand.
+- Can a day carry both an inflow and an outflow? The schema allows it (one row
+  per direction), but the parser should be checked against a real mixed day.
 - How big is a `/performance` response for your oldest account? If it is large
   the reconcile could read only the last 30 days after the first backfill.
 
@@ -504,8 +535,11 @@ Each phase ships on its own and is useful without the next one.
 1. **Engine, tables, Invest tab, manual flows.** The migration; `services::invest`
    with unit tests; the tab (savings card, by-account table, invested-vs-value
    chart, money-moved list); opt-in with *tracked since*; the two fields on
-   the Update value form; `ops` actions. All three accounts work from here,
-   Indexa's flows typed by hand. Integration tests: the tab renders for a
+   the Update value form; `ops` actions. All three accounts work from here. The
+   Indexa account is tracked like a manual one, with the default baseline (its
+   last snapshot before 1 January) and its flows typed by hand: it is already
+   linked, so the link-time path (`ON CONFLICT DO NOTHING`) never runs for it,
+   and phase 1 makes no `/performance` call. Integration tests: the tab renders for a
    seeded user; another user's account and flow ids are refused (404, not a
    silent empty page); names and notes are escaped; amount, date and tax
    validation (including tax on a deposit and tax above the withdrawal); saving
@@ -522,16 +556,24 @@ Each phase ships on its own and is useful without the next one.
    series), a bank account linked after a closed year (that year keeps its
    split), a negative baseline, a year chain with a no-capital month, and an
    account opened in July with a first-year return. Integration tests also
-   cover archiving a non-zero tracked account (refused), saving the form with
-   an empty amount on a date that already holds a flow (the flow stays), and
-   a negative tax (refused by the schema).
+   cover archiving a non-zero tracked account (confirmation, then a closing 0
+   snapshot; a value of 0.004 archives directly), saving the form with an
+   empty amount on a date that already holds a flow (the flow stays), a
+   negative tax (refused by the schema), and a mixed inflow-and-outflow day
+   (two rows). The engine tests add Indexa history older than the first bank
+   account (that year stays unsplit), a headline that equals the figures plus
+   the unsplit line, the return floor (4,000 into an empty account on 28 July
+   with 8 of gain shows "—") and a year in which every month is "—".
 2. **Indexa flows.** Parse the extra fields, backfill flows and
    *tracked since* (from the earliest `/performance` date) at link time, reconcile them in the daily sync from
    `/performance` without logging its body (as phase 0 decides). For an
    account already tracked by hand in phase 1, a one-off
-   step swaps its hand-typed flows for Indexa's, and shows where the two
-   disagreed first, so nothing is counted twice and the typing doubles as a
-   check on the parser.
+   step swaps its hand-typed flows for Indexa's, shows where the two disagreed
+   first, and **moves *tracked since* back** to the day before its earliest
+   `/performance` date with the flows imported from there, so earlier years
+   are split too. "Start tracking" on an already-linked Indexa account runs the
+   same step. Nothing is counted twice and the typing doubles as a check on the
+   parser. A test covers the swap and the reset.
 3. **Deposit suggestions.** A rule (pattern on description or counterparty →
    investment account) suggests a flow for each matching bank transaction, shown
    as pending and written only on confirm, like label suggestions: a sync never
