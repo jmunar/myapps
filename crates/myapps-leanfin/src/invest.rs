@@ -1468,38 +1468,39 @@ pub(crate) async fn pending_suggestions(
     let mut out = Vec::new();
     for c in candidates {
         let amount = -c.amount;
-        let flows: Vec<(i64, String, f64)> = sqlx::query_as(
-            "SELECT id, date, amount FROM leanfin_investment_flows WHERE account_id = ? AND source != 'indexa'",
+        let flows: Vec<(i64, String, f64, String)> = sqlx::query_as(
+            "SELECT id, date, amount, source FROM leanfin_investment_flows WHERE account_id = ? AND source != 'indexa'",
         )
         .bind(c.account_id)
         .fetch_all(pool)
         .await?;
-        let near = flows.iter().find(|(_, d, a)| {
-            (a - amount).abs() < 0.005
-                && matches!((month_index(d), month_index(&c.date)), (Some(x), Some(y)) if (x - y).abs() <= 1)
-        });
-        match near {
-            // Same date: already recorded exactly, nothing to suggest.
-            Some((_, d, _)) if *d == c.date => {}
-            Some((id, _, _)) => out.push(Pending {
-                txn_id: c.txn_id,
-                date: c.date,
-                description: c.description,
-                amount,
-                account: c.account,
-                account_id: c.account_id,
-                redate: Some(*id),
-            }),
-            None => out.push(Pending {
-                txn_id: c.txn_id,
-                date: c.date,
-                description: c.description,
-                amount,
-                account: c.account,
-                account_id: c.account_id,
-                redate: None,
-            }),
+        let same = |a: &f64| (a - amount).abs() < 0.005;
+        // Already recorded on the bank's own date: nothing to suggest.
+        if flows.iter().any(|(_, d, a, _)| *d == c.date && same(a)) {
+            continue;
         }
+        // Only a flow typed with the balance's date (`form`) can be re-dated; one
+        // already moved to a bank date (`manual`) belongs to another transfer. Of
+        // those, the closest to this transfer wins.
+        let near = flows
+            .iter()
+            .filter(|(_, _, a, src)| src == "form" && same(a))
+            .filter_map(|(id, d, _, _)| {
+                let gap = (month_index(d)? - month_index(&c.date)?).abs();
+                let days = (parse_date(d)? - parse_date(&c.date)?).num_days().abs();
+                (gap <= 1).then_some((gap, days, *id))
+            })
+            .min()
+            .map(|(_, _, id)| id);
+        out.push(Pending {
+            txn_id: c.txn_id,
+            date: c.date,
+            description: c.description,
+            amount,
+            account: c.account,
+            account_id: c.account_id,
+            redate: near,
+        });
     }
     Ok(out)
 }
@@ -1533,7 +1534,7 @@ async fn suggestion_confirm(
         let mut tx = state.pool.begin().await?;
         match p.redate {
             Some(flow_id) => {
-                sqlx::query("UPDATE leanfin_investment_flows SET date = ? WHERE id = ?")
+                sqlx::query("UPDATE leanfin_investment_flows SET date = ?, source = 'manual' WHERE id = ?")
                     .bind(&p.date)
                     .bind(flow_id)
                     .execute(&mut *tx)

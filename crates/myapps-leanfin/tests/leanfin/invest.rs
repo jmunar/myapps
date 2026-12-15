@@ -1207,3 +1207,70 @@ async fn dismissing_a_suggestion_hides_it_for_good() {
     );
     assert!(flows(&app.pool, funds).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_redated_flow_is_not_claimed_again_by_the_next_transfer() {
+    let (app, uid) = app().await;
+    let funds = manual(&app.pool, uid, "Funds").await;
+    let y = today().year();
+    let d = |m: u32, day: u32| NaiveDate::from_ymd_opt(y - 1, m, day).unwrap();
+    snap(&app.pool, funds, d(1, 1), 1000.0, "MANUAL").await;
+    track(&app.pool, funds, d(1, 1) - Duration::days(1)).await;
+    let bank = account(&app.pool, uid, "Bank F", "bank", "").await;
+    snap(&app.pool, bank, today(), 5000.0, "ITAV").await;
+    // A monthly 500 plan: one flow typed on the balance date (Feb 28), bank
+    // transfers on Feb 5 and Mar 5.
+    sqlx::query("INSERT INTO leanfin_investment_flows (account_id, date, amount, source) VALUES (?, ?, 500, 'form')")
+        .bind(funds)
+        .bind(iso(d(2, 28)))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for (ext, date) in [("feb", d(2, 5)), ("mar", d(3, 5))] {
+        ids.push(
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description) \
+                 VALUES (?, ?, ?, -500, 'EUR', 'plan FundCo') RETURNING id",
+            )
+            .bind(bank)
+            .bind(ext)
+            .bind(iso(date))
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        );
+    }
+    app.server
+        .post("/leanfin/invest/rules")
+        .form(&serde_json::json!({"pattern": "fundco", "account_id": funds, "year": ""}))
+        .expect_failure()
+        .await;
+    for id in ids {
+        app.server
+            .post(&format!("/leanfin/invest/suggestions/{id}/confirm"))
+            .form(&serde_json::json!({"year": (y - 1).to_string()}))
+            .expect_failure()
+            .await;
+    }
+    let all = flows(&app.pool, funds).await;
+    assert_eq!(all.len(), 2, "the Feb deposit was moved to March: {all:?}");
+    let dates: Vec<&str> = all.iter().map(|f| f.0.as_str()).collect();
+    assert!(
+        dates.contains(&iso(d(2, 5)).as_str()) && dates.contains(&iso(d(3, 5)).as_str()),
+        "{dates:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_tax_a_hair_over_the_withdrawal_is_refused_with_a_message() {
+    let (app, uid) = app().await;
+    let id = manual(&app.pool, uid, "Funds").await;
+    snap(&app.pool, id, today(), 1000.0, "MANUAL").await;
+    track(&app.pool, id, today() - Duration::days(40)).await;
+    assert!(
+        post_flow(&app, id, &iso(today()), "-50", "50.004")
+            .await
+            .contains("error=tax_large")
+    );
+}

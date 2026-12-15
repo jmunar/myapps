@@ -128,7 +128,8 @@ pub async fn record_investment_flow(
     if tax > 0.0 && amount > 0.0 {
         return Err(InvestError::TaxOnDeposit);
     }
-    if tax > -amount + 0.005 && tax > 0.0 {
+    // Exactly the table's CHECK (`tax <= -amount`), so nothing slips past to fail there.
+    if tax > 0.0 && tax > -amount {
         return Err(InvestError::TaxTooLarge);
     }
     let kind: Option<String> = sqlx::query_scalar(
