@@ -11,6 +11,7 @@
 
 use chrono::{Datelike, Duration, NaiveDate};
 use serde::Serialize;
+use sqlx::SqlitePool;
 
 /// A return is only shown when the capital at work is at least this share of the
 /// capital put to work (start value plus deposits); otherwise it is noise.
@@ -379,6 +380,173 @@ pub fn analyse(accts: &[Series], year: i32, cut: NaiveDate) -> Report {
     }
 }
 
+// ── Loading ─────────────────────────────────────────────────────
+
+/// The date a manual entry form opens on: today, except in the first five days
+/// of a month, when people write down the month-end balance and the entry
+/// belongs to the last day of the previous month. Pure, so the edges are tested.
+pub fn default_entry_date(today: NaiveDate) -> NaiveDate {
+    if today.day() <= 5 {
+        today.with_day(1).unwrap() - Duration::days(1)
+    } else {
+        today
+    }
+}
+
+fn parse_date(s: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+}
+
+#[derive(sqlx::FromRow)]
+struct Acc {
+    id: i64,
+    name: String,
+    account_type: String,
+    archived: bool,
+    tracked_since: Option<String>,
+    latest: Option<String>,
+}
+
+async fn accounts(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Vec<Acc>> {
+    Ok(sqlx::query_as(
+        r#"SELECT a.id, COALESCE(a.account_name, a.bank_name) AS name, a.account_type, a.archived,
+                  i.tracked_since,
+                  (SELECT MAX(date) FROM leanfin_balance_snapshots WHERE account_id = a.id) AS latest
+           FROM leanfin_accounts a
+           LEFT JOIN leanfin_investments i ON i.account_id = a.id
+           WHERE a.user_id = ? AND COALESCE(a.balance_currency, 'EUR') = 'EUR'
+           ORDER BY a.id"#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The oldest latest-snapshot date among every non-archived bank account,
+/// Indexa account and tracked manual account, and the account that sets it.
+/// Data after it is not used yet: a deposit would show as a cost until the
+/// slowest account catches up.
+pub async fn cut_date(
+    pool: &SqlitePool,
+    user_id: i64,
+) -> anyhow::Result<Option<(NaiveDate, String)>> {
+    Ok(accounts(pool, user_id)
+        .await?
+        .into_iter()
+        .filter(|a| {
+            !a.archived
+                && (a.account_type == "bank"
+                    || a.account_type == "indexa"
+                    || a.tracked_since.is_some())
+        })
+        .filter_map(|a| Some((parse_date(a.latest.as_deref()?)?, a.name)))
+        .min_by_key(|(d, _)| *d))
+}
+
+/// Everything the engine needs for `year`. Archived accounts are **not**
+/// filtered out: archiving only hides an account from lists, so a closed year
+/// never changes when an account is archived later. Any failure is an error and
+/// the page shows an error card, because a missing account is a wrong number,
+/// not an empty page.
+pub async fn load(pool: &SqlitePool, user_id: i64, year: i32) -> anyhow::Result<Vec<Series>> {
+    use super::balance::get_balance_series;
+
+    let today = chrono::Local::now().date_naive();
+    let from = NaiveDate::from_ymd_opt(year, 1, 1).unwrap() - Duration::days(1);
+    let days = (today - from).num_days().max(0);
+
+    let mut out = Vec::new();
+    for a in accounts(pool, user_id).await? {
+        if a.account_type == "bank" {
+            // First snapshot, and the history the balance walk rebuilds behind
+            // it: transactions linked to *that* snapshot. Backfilled ones are
+            // linked to the latest snapshot, which the walk never reads, so
+            // they must not move the baseline. Not taken from the series: it
+            // pads flat points back to the window start.
+            let first: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, date FROM leanfin_balance_snapshots WHERE account_id = ? ORDER BY date ASC, id ASC LIMIT 1",
+            )
+            .bind(a.id)
+            .fetch_optional(pool)
+            .await?;
+            let Some((snap, first_date)) = first else { continue };
+            let earliest_txn: Option<String> = sqlx::query_scalar(
+                "SELECT MIN(date) FROM leanfin_transactions WHERE snapshot_id = ? AND date <= ?",
+            )
+            .bind(snap)
+            .bind(&first_date)
+            .fetch_one(pool)
+            .await?;
+            let baseline = [Some(first_date.as_str()), earliest_txn.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter_map(parse_date)
+                .min()
+                .ok_or_else(|| anyhow::anyhow!("account {} has no usable dates", a.id))?;
+            let values = get_balance_series(pool, a.id, days)
+                .await?
+                .into_iter()
+                .filter_map(|p| Some((parse_date(&p.date)?, p.balance)))
+                .collect();
+            out.push(Series {
+                id: a.id,
+                name: a.name,
+                kind: Kind::Bank,
+                manual: false,
+                baseline,
+                values,
+                flows: vec![],
+                dividends: vec![],
+            });
+        } else if let Some(since) = a.tracked_since.as_deref().and_then(parse_date) {
+            let rows: Vec<(String, f64)> = sqlx::query_as(
+                "SELECT date, balance FROM leanfin_balance_snapshots WHERE account_id = ? ORDER BY date ASC, id ASC",
+            )
+            .bind(a.id)
+            .fetch_all(pool)
+            .await?;
+            // One value per day: with two snapshots on a day the later wins.
+            let mut values: Vec<(NaiveDate, f64)> = Vec::new();
+            for (d, v) in rows {
+                let Some(d) = parse_date(&d) else { continue };
+                match values.last_mut() {
+                    Some(last) if last.0 == d => last.1 = v,
+                    _ => values.push((d, v)),
+                }
+            }
+            let flows: Vec<(String, f64, f64)> = sqlx::query_as(
+                "SELECT date, amount, tax FROM leanfin_investment_flows WHERE account_id = ?",
+            )
+            .bind(a.id)
+            .fetch_all(pool)
+            .await?;
+            let divs: Vec<(String, f64)> = sqlx::query_as(
+                "SELECT date, amount FROM leanfin_investment_dividends WHERE account_id = ?",
+            )
+            .bind(a.id)
+            .fetch_all(pool)
+            .await?;
+            out.push(Series {
+                id: a.id,
+                name: a.name,
+                kind: Kind::Invest,
+                manual: a.account_type == "manual",
+                baseline: since,
+                values,
+                flows: flows
+                    .into_iter()
+                    .filter_map(|(d, amount, tax)| Some(Flow { date: parse_date(&d)?, amount, tax }))
+                    .collect(),
+                dividends: divs
+                    .into_iter()
+                    .filter_map(|(d, x)| Some((parse_date(&d)?, x)))
+                    .collect(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +787,15 @@ mod tests {
         let r = analyse(&s, 2026, d(2026, 12, 31));
         assert_eq!(r.edges.len(), 1);
         assert_eq!(r.edges[0].last.as_deref(), Some("2025-12-12"));
+    }
+
+    #[test]
+    fn default_entry_date_edges() {
+        assert_eq!(default_entry_date(d(2026, 1, 3)), d(2025, 12, 31));
+        assert_eq!(default_entry_date(d(2026, 3, 5)), d(2026, 2, 28));
+        assert_eq!(default_entry_date(d(2026, 3, 6)), d(2026, 3, 6));
+        assert_eq!(default_entry_date(d(2028, 3, 1)), d(2028, 2, 29));
+        assert_eq!(default_entry_date(d(2028, 2, 29)), d(2028, 2, 29));
     }
 
     #[test]

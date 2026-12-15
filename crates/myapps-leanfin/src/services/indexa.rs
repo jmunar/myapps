@@ -10,7 +10,12 @@
 //! `/users/me` and `/accounts/{n}` embed heavy personal data — postal address,
 //! email, national ID document numbers, risk-profile answers. Those responses
 //! are therefore **never** written to `leanfin_api_payloads`. Only
-//! `/portfolio` and `/performance`, which contain no personal data, are logged.
+//! `/performance`, which contains no personal data, is logged, and only when
+//! the call or the parse fails: a daily success would keep a whole valuation
+//! history per account per day.
+//!
+//! The only data call is `/performance`: one response carries every daily
+//! valuation and the money moved in and out, so a missed run heals at the next.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -67,21 +72,6 @@ struct UsersMeResponse {
     accounts: Vec<IndexaAccount>,
 }
 
-/// `/accounts/{n}/portfolio` → `portfolio`. The daily valuation.
-#[derive(Deserialize)]
-pub struct Portfolio {
-    pub total_amount: f64,
-    pub cash_amount: f64,
-    pub instruments_amount: f64,
-    /// Valuation date, `YYYY-MM-DD`.
-    pub date: String,
-}
-
-#[derive(Deserialize)]
-struct PortfolioResponse {
-    portfolio: Portfolio,
-}
-
 /// One daily valuation from `/accounts/{n}/performance` → `portfolios[]`.
 /// Richer than the `YYYYMMDD`-keyed `return.total_amounts` map and already
 /// carries an ISO date, so it is what the history backfill reads.
@@ -90,6 +80,16 @@ pub struct PortfolioPoint {
     /// `YYYY-MM-DD`.
     pub date: String,
     pub total_amount: f64,
+    /// The day's deposits, not a running total. `Option` because a `null`
+    /// would fail the whole parse under `#[serde(default)]` alone.
+    pub inflows: Option<f64>,
+    /// The day's withdrawals. Recorded as typed by Indexa (gross is assumed).
+    pub outflows: Option<f64>,
+    /// Tax Indexa moved out of the account. Not read: seen with no withdrawal
+    /// (tax taken inside the account, already part of the value), and nothing
+    /// in a real taxed withdrawal yet says whether `outflows` includes it.
+    #[allow(dead_code)]
+    pub tax_outflows: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -176,51 +176,12 @@ pub async fn list_accounts(token: &str) -> Result<Vec<IndexaAccount>> {
     Ok(data.accounts)
 }
 
-/// Current portfolio valuation. This is the only call the routine sync needs.
-pub async fn get_portfolio(
-    pool: &SqlitePool,
-    token: &str,
-    account_number: &str,
-    account_id: Option<i64>,
-) -> Result<Portfolio> {
-    validate_account_number(account_number)?;
-    let start = Instant::now();
-
-    let resp = client(token)?
-        .get(format!("{API_BASE}/accounts/{account_number}/portfolio"))
-        .send()
-        .await
-        .context("failed to send Indexa portfolio request")?;
-
-    let status_code = resp.status().as_u16();
-    let text = resp
-        .text()
-        .await
-        .context("failed to read Indexa portfolio response")?;
-    let duration_ms = start.elapsed().as_millis() as u64;
-
-    save_payload(
-        pool,
-        account_id,
-        "GET",
-        "/accounts/{n}/portfolio",
-        &text,
-        status_code,
-        duration_ms,
-    )
-    .await;
-
-    if status_code >= 400 {
-        anyhow::bail!("Indexa portfolio failed ({status_code})");
-    }
-
-    let data: PortfolioResponse =
-        serde_json::from_str(&text).context("failed to parse Indexa portfolio response")?;
-    Ok(data.portfolio)
-}
-
-/// Full performance payload, including the daily valuation history used to
-/// backfill `leanfin_balance_snapshots` when an account is first linked.
+/// Full performance payload: the daily valuation history with the money moved
+/// each day. Read whole on every run so a missed day heals at the next.
+///
+/// The body is kept in `leanfin_api_payloads` only when the call or the parse
+/// fails, so there is something to read; a success would be a whole history per
+/// account per day.
 pub async fn get_performance(
     pool: &SqlitePool,
     token: &str,
@@ -243,22 +204,113 @@ pub async fn get_performance(
         .context("failed to read Indexa performance response")?;
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    save_payload(
-        pool,
-        account_id,
-        "GET",
-        "/accounts/{n}/performance",
-        &text,
-        status_code,
-        duration_ms,
-    )
-    .await;
+    let parsed = if status_code >= 400 {
+        None
+    } else {
+        serde_json::from_str::<Performance>(&text).ok()
+    };
+    if parsed.is_none() {
+        save_payload(
+            pool,
+            account_id,
+            "GET",
+            "/accounts/{n}/performance",
+            &text,
+            status_code,
+            duration_ms,
+        )
+        .await;
+    }
 
     if status_code >= 400 {
         anyhow::bail!("Indexa performance failed ({status_code})");
     }
 
-    serde_json::from_str(&text).context("failed to parse Indexa performance response")
+    parsed.context("failed to parse Indexa performance response")
+}
+
+/// Import one account's whole `/performance` series in one transaction: upsert
+/// every snapshot, replace the account's `indexa` flows, set the cached balance
+/// from the latest-dated row and track the account from the day before its first
+/// valuation (afterwards only ever earlier, so a trailing window cannot roll a
+/// closed year's baseline forward).
+///
+/// Kept apart from the HTTP fetch so a test can feed it a canned response. Any
+/// failure rolls everything back: skipping a row would leave a flow out and read
+/// as a gain. The error names the day and the row's values, because the body is
+/// not kept after a successful fetch.
+pub async fn import_performance(
+    pool: &SqlitePool,
+    account_id: i64,
+    performance: &Performance,
+) -> Result<()> {
+    use chrono::{Duration, NaiveDate};
+
+    let mut rows = Vec::with_capacity(performance.portfolios.len());
+    for p in &performance.portfolios {
+        let date = NaiveDate::parse_from_str(&p.date, "%Y-%m-%d")
+            .with_context(|| format!("Indexa row has a bad date {:?}", p.date))?;
+        let (inflows, outflows) = (p.inflows.unwrap_or(0.0), p.outflows.unwrap_or(0.0));
+        anyhow::ensure!(
+            p.total_amount.is_finite() && inflows >= 0.0 && outflows >= 0.0,
+            "Indexa row {} has unusable values (total {}, inflows {inflows}, outflows {outflows})",
+            p.date,
+            p.total_amount
+        );
+        rows.push((date, p.total_amount, inflows, outflows));
+    }
+    let first = rows.iter().map(|r| r.0).min();
+    let latest = rows.iter().max_by_key(|r| r.0);
+    let (Some(first), Some(latest)) = (first, latest) else {
+        anyhow::bail!("Indexa /performance returned no valuations");
+    };
+    let tracked_since = (first - Duration::days(1)).format("%Y-%m-%d").to_string();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"INSERT INTO leanfin_investments (account_id, tracked_since) VALUES (?, ?)
+           ON CONFLICT(account_id) DO UPDATE SET tracked_since = MIN(tracked_since, excluded.tracked_since)"#,
+    )
+    .bind(account_id)
+    .bind(&tracked_since)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM leanfin_investment_flows WHERE account_id = ? AND source = 'indexa'")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for (date, total, inflows, outflows) in &rows {
+        let day = date.format("%Y-%m-%d").to_string();
+        let ctx = || format!("Indexa row {day} (total {total}, inflows {inflows}, outflows {outflows}) was refused");
+        let timestamp = super::balance::timestamp_for_balance_type("INDEXA", Some(&day));
+        super::balance::record_balance_snapshot(&mut *tx, account_id, *total, "INDEXA", &timestamp)
+            .await
+            .with_context(ctx)?;
+        // One row per day and direction, so a mixed day is two rows.
+        for amount in [*inflows, -*outflows] {
+            if amount != 0.0 {
+                sqlx::query(
+                    "INSERT INTO leanfin_investment_flows (account_id, date, amount, source) VALUES (?, ?, ?, 'indexa')",
+                )
+                .bind(account_id)
+                .bind(&day)
+                .bind(amount)
+                .execute(&mut *tx)
+                .await
+                .with_context(ctx)?;
+            }
+        }
+    }
+
+    sqlx::query("UPDATE leanfin_accounts SET balance_amount = ?, balance_currency = 'EUR' WHERE id = ?")
+        .bind(latest.1)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -274,18 +326,6 @@ mod tests {
         assert!(validate_account_number("ABC/portfolio").is_err());
         assert!(validate_account_number("ABC 1DE").is_err());
         assert!(validate_account_number(&"A".repeat(33)).is_err());
-    }
-
-    #[test]
-    fn parses_portfolio_response() {
-        let json = r#"{"portfolio":{"total_amount":1234.5,"cash_amount":1234.5,
-            "instruments_amount":0,"instruments_cost":0,"date":"2026-08-28",
-            "created_at":"2026-08-28 00:00:00","inflows":1234.5,"outflows":0,
-            "tax_outflows":0,"accrued_interest":0},"comparison":[],"extra":{}}"#;
-        let parsed: PortfolioResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.portfolio.total_amount, 1234.5);
-        assert_eq!(parsed.portfolio.date, "2026-08-28");
-        assert_eq!(parsed.portfolio.instruments_amount, 0.0);
     }
 
     #[test]

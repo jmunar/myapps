@@ -37,7 +37,7 @@ pub fn date_from_timestamp(ts: &str) -> &str {
 /// (account, balance_type, date). Keeping the row id stable across same-day
 /// re-syncs preserves the snapshot_id link on previously inserted transactions.
 pub async fn record_balance_snapshot(
-    pool: &SqlitePool,
+    pool: impl sqlx::SqliteExecutor<'_>,
     account_id: i64,
     balance: f64,
     balance_type: &str,
