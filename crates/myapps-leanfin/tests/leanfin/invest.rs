@@ -1376,3 +1376,109 @@ async fn a_transfer_matching_two_rules_goes_to_the_first() {
     assert_eq!(page.matches("to AlphaBeta").count(), 1, "suggested twice");
     assert!(page.contains("80.00 → Funds A"), "{page}");
 }
+
+#[tokio::test]
+async fn deleting_a_confirmed_flow_makes_the_transfer_suggestible_again() {
+    let (app, uid) = app().await;
+    let funds = manual(&app.pool, uid, "Funds").await;
+    snap(
+        &app.pool,
+        funds,
+        today() - Duration::days(60),
+        1000.0,
+        "MANUAL",
+    )
+    .await;
+    track(&app.pool, funds, today() - Duration::days(60)).await;
+    let bank = account(&app.pool, uid, "Bank H", "bank", "").await;
+    snap(&app.pool, bank, today(), 5000.0, "ITAV").await;
+    let t: i64 = sqlx::query_scalar(
+        "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description) \
+         VALUES (?, 'q', ?, -60, 'EUR', 'to FundCo') RETURNING id",
+    )
+    .bind(bank)
+    .bind(iso(today() - Duration::days(1)))
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    app.server
+        .post("/leanfin/invest/rules")
+        .form(&serde_json::json!({"pattern": "fundco", "account_id": funds, "year": ""}))
+        .expect_failure()
+        .await;
+    app.server
+        .post(&format!("/leanfin/invest/suggestions/{t}/confirm"))
+        .form(&serde_json::json!({"year": ""}))
+        .expect_failure()
+        .await;
+    assert!(
+        !app.server
+            .get("/leanfin/invest/data")
+            .await
+            .text()
+            .contains("to FundCo")
+    );
+    let flow: i64 =
+        sqlx::query_scalar("SELECT id FROM leanfin_investment_flows WHERE account_id = ?")
+            .bind(funds)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    app.server
+        .post(&format!("/leanfin/invest/flows/{flow}/delete"))
+        .form(&serde_json::json!({"year": ""}))
+        .expect_failure()
+        .await;
+    assert!(
+        app.server
+            .get("/leanfin/invest/data")
+            .await
+            .text()
+            .contains("to FundCo"),
+        "the transfer stayed hidden after its flow was deleted"
+    );
+}
+
+#[tokio::test]
+async fn a_hostile_bank_date_is_escaped_in_the_redate_label() {
+    let (app, uid) = app().await;
+    let funds = manual(&app.pool, uid, "Funds").await;
+    snap(
+        &app.pool,
+        funds,
+        today() - Duration::days(60),
+        1000.0,
+        "MANUAL",
+    )
+    .await;
+    track(&app.pool, funds, today() - Duration::days(60)).await;
+    let bank = account(&app.pool, uid, "Bank I", "bank", "").await;
+    snap(&app.pool, bank, today(), 5000.0, "ITAV").await;
+    // A provider-supplied date string is stored unparsed.
+    let evil = format!("{}<b>x</b>", iso(today()));
+    sqlx::query("INSERT INTO leanfin_investment_flows (account_id, date, amount, source) VALUES (?, ?, 70, 'form')")
+        .bind(funds)
+        .bind(iso(today()))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description) \
+         VALUES (?, 'w', ?, -70, 'EUR', 'to FundCo')",
+    )
+    .bind(bank)
+    .bind(&evil)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    app.server
+        .post("/leanfin/invest/rules")
+        .form(&serde_json::json!({"pattern": "fundco", "account_id": funds, "year": ""}))
+        .expect_failure()
+        .await;
+    let page = app.server.get("/leanfin/invest/data").await.text();
+    assert!(
+        !page.contains("<b>x</b>"),
+        "the bank's date reached the page raw"
+    );
+}

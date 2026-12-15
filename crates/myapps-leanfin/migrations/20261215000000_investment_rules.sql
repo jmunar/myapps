@@ -8,8 +8,11 @@ CREATE TABLE leanfin_investment_rules (
     account_id INTEGER NOT NULL REFERENCES leanfin_investments(account_id) ON DELETE CASCADE
 );
 
--- Transactions already confirmed or dismissed, so a suggestion appears once.
+-- Transactions already confirmed or dismissed, so a suggestion appears once. A
+-- confirmed one is tied to the flow it wrote (or re-dated): deleting that flow,
+-- or stopping tracking, makes the transfer suggestible again.
 CREATE TABLE leanfin_investment_suggestions_done (
     transaction_id INTEGER PRIMARY KEY REFERENCES leanfin_transactions(id) ON DELETE CASCADE,
-    outcome        TEXT NOT NULL CHECK (outcome IN ('confirmed', 'dismissed'))
+    outcome        TEXT NOT NULL CHECK (outcome IN ('confirmed', 'dismissed')),
+    flow_id        INTEGER REFERENCES leanfin_investment_flows(id) ON DELETE CASCADE
 );

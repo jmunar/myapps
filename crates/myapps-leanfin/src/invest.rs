@@ -705,7 +705,7 @@ fn money_moved_card(
             .iter()
             .map(|p| {
                 let what = match &p.redate {
-                    Some(_) => fill(t.inv_sugg_redate, &[("date", &p.date)]),
+                    Some(_) => fill(t.inv_sugg_redate, &[("date", &html_escape(&p.date))]),
                     None => t.inv_sugg_new.to_string(),
                 };
                 format!(
@@ -1536,13 +1536,14 @@ async fn suggestion_confirm(
     };
     let result: Result<(), InvestError> = async {
         let mut tx = state.pool.begin().await?;
-        match p.redate {
+        let flow_id = match p.redate {
             Some(flow_id) => {
                 sqlx::query("UPDATE leanfin_investment_flows SET date = ?, source = 'manual' WHERE id = ?")
                     .bind(&p.date)
                     .bind(flow_id)
                     .execute(&mut *tx)
                     .await?;
+                flow_id
             }
             None => {
                 let flow = NewFlow {
@@ -1554,12 +1555,16 @@ async fn suggestion_confirm(
                     note: Some("bank transfer"),
                 };
                 ops::record_investment_flow(&mut tx, user_id.0, &flow).await?;
+                sqlx::query_scalar("SELECT last_insert_rowid()")
+                    .fetch_one(&mut *tx)
+                    .await?
             }
-        }
+        };
         sqlx::query(
-            "INSERT INTO leanfin_investment_suggestions_done (transaction_id, outcome) VALUES (?, 'confirmed')",
+            "INSERT INTO leanfin_investment_suggestions_done (transaction_id, outcome, flow_id) VALUES (?, 'confirmed', ?)",
         )
         .bind(txn_id)
+        .bind(flow_id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
