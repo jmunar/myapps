@@ -283,7 +283,11 @@ pub async fn import_performance(
 
     for (date, total, inflows, outflows) in &rows {
         let day = date.format("%Y-%m-%d").to_string();
-        let ctx = || format!("Indexa row {day} (total {total}, inflows {inflows}, outflows {outflows}) was refused");
+        let ctx = || {
+            format!(
+                "Indexa row {day} (total {total}, inflows {inflows}, outflows {outflows}) was refused"
+            )
+        };
         let timestamp = super::balance::timestamp_for_balance_type("INDEXA", Some(&day));
         super::balance::record_balance_snapshot(&mut *tx, account_id, *total, "INDEXA", &timestamp)
             .await
@@ -304,11 +308,13 @@ pub async fn import_performance(
         }
     }
 
-    sqlx::query("UPDATE leanfin_accounts SET balance_amount = ?, balance_currency = 'EUR' WHERE id = ?")
-        .bind(latest.1)
-        .bind(account_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE leanfin_accounts SET balance_amount = ?, balance_currency = 'EUR' WHERE id = ?",
+    )
+    .bind(latest.1)
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

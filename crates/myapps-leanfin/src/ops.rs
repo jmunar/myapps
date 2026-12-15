@@ -1,5 +1,5 @@
-use myapps_core::command::{CommandAction, CommandParam, CommandResult, ParamType, text_param};
 use chrono::NaiveDate;
+use myapps_core::command::{CommandAction, CommandParam, CommandResult, ParamType, text_param};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 
@@ -42,7 +42,6 @@ pub async fn first_manual_account(
     Ok(row.map(|r| r.0))
 }
 
-
 // ── Investment flows ────────────────────────────────────────
 
 /// Why an investment action was refused. Handlers map these to translated
@@ -67,8 +66,12 @@ pub enum InvestError {
 impl std::fmt::Display for InvestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NotTracked => "That account is not an investment account you track. Start tracking it first.",
-            Self::IndexaManaged => "Indexa deposits and withdrawals are imported; they cannot be typed.",
+            Self::NotTracked => {
+                "That account is not an investment account you track. Start tracking it first."
+            }
+            Self::IndexaManaged => {
+                "Indexa deposits and withdrawals are imported; they cannot be typed."
+            }
             Self::NotManual => "Only manual accounts can be tracked by hand.",
             Self::ReadOnly => "Imported flows cannot be changed.",
             Self::ZeroAmount => "The amount cannot be 0.",
@@ -108,7 +111,14 @@ pub async fn record_investment_flow(
     user_id: i64,
     flow: &NewFlow<'_>,
 ) -> Result<(), InvestError> {
-    let NewFlow { account_id, date, amount, tax, source, note } = *flow;
+    let NewFlow {
+        account_id,
+        date,
+        amount,
+        tax,
+        source,
+        note,
+    } = *flow;
     if !amount.is_finite() || !tax.is_finite() || tax < 0.0 {
         return Err(InvestError::Invalid);
     }
@@ -209,12 +219,13 @@ pub async fn track_investment(
     since: NaiveDate,
     funded_after: Option<bool>,
 ) -> Result<Tracking, InvestError> {
-    let kind: Option<String> =
-        sqlx::query_scalar("SELECT account_type FROM leanfin_accounts WHERE id = ? AND user_id = ?")
-            .bind(account_id)
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await?;
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT account_type FROM leanfin_accounts WHERE id = ? AND user_id = ?",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
     match kind.as_deref() {
         None => return Err(InvestError::NotTracked),
         Some("manual") => {}
@@ -262,10 +273,12 @@ pub async fn track_investment(
     .await?;
     if let Some((first_date, value)) = opening {
         // Re-answering "yes" must not stack a second opening deposit.
-        sqlx::query("DELETE FROM leanfin_investment_flows WHERE account_id = ? AND note = 'opening'")
-            .bind(account_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM leanfin_investment_flows WHERE account_id = ? AND note = 'opening'",
+        )
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
         if value > 0.0 {
             let flow = NewFlow {
                 account_id,
@@ -423,8 +436,18 @@ pub async fn dispatch(
                 .map_err(|e| format!("Database error: {e}"))?
                 .ok_or_else(|| format!("No tracked investment account called \"{name}\"."))?;
             let today = chrono::Local::now().date_naive();
-            let mut conn = pool.acquire().await.map_err(|e| format!("Database error: {e}"))?;
-            let flow = NewFlow { account_id, date: today, amount, tax, source: "manual", note: None };
+            let mut conn = pool
+                .acquire()
+                .await
+                .map_err(|e| format!("Database error: {e}"))?;
+            let flow = NewFlow {
+                account_id,
+                date: today,
+                amount,
+                tax,
+                source: "manual",
+                note: None,
+            };
             record_investment_flow(&mut conn, user_id, &flow)
                 .await
                 .map_err(|e| e.to_string())?;

@@ -91,7 +91,7 @@ pub struct Month {
     pub savings: f64,
     pub lines: Lines,
     /// Gain per investment account this month (whole month, whatever the split).
-    pub gains: Vec<(String, f64)>,
+    pub gains: Vec<(i64, String, f64)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -306,11 +306,15 @@ pub fn analyse(accts: &[Series], year: i32, cut: NaiveDate) -> Report {
             label: format!("{year}-{m:02}"),
             savings: whole.savings(),
             lines,
-            gains: whole.gains.iter().map(|g| (g.1.clone(), g.2)).collect(),
+            gains: whole.gains.clone(),
         });
     }
 
-    let invest = || accts.iter().filter(|s| s.kind == Kind::Invest && s.baseline <= b);
+    let invest = || {
+        accts
+            .iter()
+            .filter(|s| s.kind == Kind::Invest && s.baseline <= b)
+    };
     let rows = invest()
         .map(|s| {
             let af = a.max(s.baseline);
@@ -351,7 +355,9 @@ pub fn analyse(accts: &[Series], year: i32, cut: NaiveDate) -> Report {
     // that entry and the edge has left the bank but is not in the value yet.
     let mut edges = Vec::new();
     for edge in [a, year_end].into_iter().filter(|e| *e <= cut) {
-        for s in accts.iter().filter(|s| s.manual && s.kind == Kind::Invest && s.baseline <= edge)
+        for s in accts
+            .iter()
+            .filter(|s| s.manual && s.kind == Kind::Invest && s.baseline <= edge)
         {
             let last = s.last_entry(edge);
             if last != Some(edge) {
@@ -469,7 +475,9 @@ pub async fn load(pool: &SqlitePool, user_id: i64, year: i32) -> anyhow::Result<
             .bind(a.id)
             .fetch_optional(pool)
             .await?;
-            let Some((snap, first_date)) = first else { continue };
+            let Some((snap, first_date)) = first else {
+                continue;
+            };
             let earliest_txn: Option<String> = sqlx::query_scalar(
                 "SELECT MIN(date) FROM leanfin_transactions WHERE snapshot_id = ? AND date <= ?",
             )
@@ -535,7 +543,13 @@ pub async fn load(pool: &SqlitePool, user_id: i64, year: i32) -> anyhow::Result<
                 values,
                 flows: flows
                     .into_iter()
-                    .filter_map(|(d, amount, tax)| Some(Flow { date: parse_date(&d)?, amount, tax }))
+                    .filter_map(|(d, amount, tax)| {
+                        Some(Flow {
+                            date: parse_date(&d)?,
+                            amount,
+                            tax,
+                        })
+                    })
                     .collect(),
                 dividends: divs
                     .into_iter()
@@ -656,7 +670,12 @@ mod tests {
     fn existing_account_added_in_march_is_not_earnings() {
         let mut s = worked_example();
         // 10,000 already held, started typing it in March: baseline = first entry.
-        let late = series(5, Kind::Invest, d(2026, 3, 15), &[(d(2026, 3, 15), 10_000.0), (d(2026, 12, 31), 10_300.0)]);
+        let late = series(
+            5,
+            Kind::Invest,
+            d(2026, 3, 15),
+            &[(d(2026, 3, 15), 10_000.0), (d(2026, 12, 31), 10_300.0)],
+        );
         s.push(late);
         let r = analyse(&s, 2026, d(2026, 12, 31));
         near(r.accounts[3].gain_year, 300.0);
@@ -664,7 +683,10 @@ mod tests {
         assert_eq!(r.split_from.as_deref(), Some("2026-03-15"));
         // The 10,000 is nowhere in earnings: they only move by what was earned.
         near(r.headline, 9_910.0 + 300.0);
-        near(r.headline, r.lines.earnings + r.lines.gain + r.lines.tax + r.lines.unsplit);
+        near(
+            r.headline,
+            r.lines.earnings + r.lines.gain + r.lines.tax + r.lines.unsplit,
+        );
     }
 
     #[test]
@@ -678,20 +700,33 @@ mod tests {
     #[test]
     fn emptied_account_gain_and_no_return() {
         let (a, b) = (d(2025, 12, 31), d(2026, 12, 31));
-        let mut bank = series(1, Kind::Bank, a, &[(a, 0.0), (d(2026, 1, 10), 10_030.0), (b, 10_030.0)]);
+        let mut bank = series(
+            1,
+            Kind::Bank,
+            a,
+            &[(a, 0.0), (d(2026, 1, 10), 10_030.0), (b, 10_030.0)],
+        );
         bank.manual = false;
         let mut acc = series(2, Kind::Invest, a, &[(a, 10_000.0), (d(2026, 1, 10), 0.0)]);
         acc.flows = vec![flow(d(2026, 1, 10), -10_030.0, 0.0)];
         let r = analyse(&[bank, acc], 2026, b);
         near(r.accounts[0].gain_year, 30.0);
-        assert!(r.accounts[0].return_pct.is_none(), "denominator 245 < floor 2,500");
+        assert!(
+            r.accounts[0].return_pct.is_none(),
+            "denominator 245 < floor 2,500"
+        );
         near(r.lines.earnings, 0.0);
     }
 
     #[test]
     fn late_deposit_return_is_dashed() {
         let (a, b) = (d(2025, 12, 31), d(2026, 12, 31));
-        let mut acc = series(1, Kind::Invest, a, &[(d(2026, 12, 20), 4_008.0), (b, 4_008.0)]);
+        let mut acc = series(
+            1,
+            Kind::Invest,
+            a,
+            &[(d(2026, 12, 20), 4_008.0), (b, 4_008.0)],
+        );
         acc.flows = vec![flow(d(2026, 12, 20), 4_000.0, 0.0)];
         let mut bank = series(2, Kind::Bank, a, &[(a, 5_000.0), (b, 1_000.0)]);
         bank.manual = false;
@@ -715,7 +750,12 @@ mod tests {
         // A bank linked in June: its baseline is June even though a padded series
         // would start in January. Only changes after June enter the headline.
         let (a, b) = (d(2025, 12, 31), d(2026, 12, 31));
-        let mut bank = series(1, Kind::Bank, d(2026, 6, 1), &[(a, 5_000.0), (d(2026, 6, 1), 5_000.0), (b, 5_500.0)]);
+        let mut bank = series(
+            1,
+            Kind::Bank,
+            d(2026, 6, 1),
+            &[(a, 5_000.0), (d(2026, 6, 1), 5_000.0), (b, 5_500.0)],
+        );
         bank.manual = false;
         let r = analyse(&[bank], 2026, b);
         near(r.headline, 500.0);
@@ -737,7 +777,12 @@ mod tests {
     #[test]
     fn indexa_older_than_the_first_bank_leaves_the_year_unsplit() {
         let (a, b) = (d(2025, 12, 31), d(2026, 12, 31));
-        let mut acc = series(1, Kind::Invest, d(2025, 6, 1), &[(a, 1_000.0), (b, 1_100.0)]);
+        let mut acc = series(
+            1,
+            Kind::Invest,
+            d(2025, 6, 1),
+            &[(a, 1_000.0), (b, 1_100.0)],
+        );
         acc.flows = vec![];
         let r = analyse(&[acc], 2026, b);
         assert_eq!(r.no_bank_before, None);
@@ -746,7 +791,12 @@ mod tests {
 
         let mut bank = series(2, Kind::Bank, d(2027, 3, 1), &[(d(2027, 3, 1), 10.0)]);
         bank.manual = false;
-        let mut acc2 = series(1, Kind::Invest, d(2025, 6, 1), &[(a, 1_000.0), (b, 1_100.0)]);
+        let mut acc2 = series(
+            1,
+            Kind::Invest,
+            d(2025, 6, 1),
+            &[(a, 1_000.0), (b, 1_100.0)],
+        );
         acc2.flows = vec![];
         let r = analyse(&[acc2, bank], 2026, b);
         assert_eq!(r.no_bank_before.as_deref(), Some("2027-03-01"));
@@ -759,7 +809,12 @@ mod tests {
         let (a, b) = (d(2025, 12, 31), d(2026, 12, 31));
         let mut bank = series(1, Kind::Bank, a, &[(a, 100.0), (b, 200.0)]);
         bank.manual = false;
-        let mut card = series(2, Kind::Bank, d(2026, 4, 1), &[(d(2026, 4, 1), -300.0), (b, -250.0)]);
+        let mut card = series(
+            2,
+            Kind::Bank,
+            d(2026, 4, 1),
+            &[(d(2026, 4, 1), -300.0), (b, -250.0)],
+        );
         card.manual = false;
         let r = analyse(&[bank, card], 2026, b);
         assert_eq!(r.split_from.as_deref(), Some("2026-04-01"));
