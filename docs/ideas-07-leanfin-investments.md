@@ -226,17 +226,19 @@ the value already contains them.
 A new nav item after Balance. One year at a time, `◀ 2026 ▶` (buttons, so
 the nav swipe is not involved), month buckets.
 
-**The current year ends where the slowest manual account does.** Bank and
-Indexa data are live and manual balances arrive once a month, so on 12 December
-a deposit made on the 5th would show as a cost with no gain until the funds
-account is updated. The window therefore ends at the *oldest last entry among
-the tracked manual accounts that are not archived* (the cut date), and the card
-says so:
-"as of 30 Nov, waiting for 'Funds'". Bank and Indexa data after that date are
-not used by this tab yet (the Balance tab still shows them). In early January
-the cut date can still be in the previous year: the selector then opens on the
-year that contains the cut date, and a later year shows only the waiting note,
-no chart.
+**The current year ends where the slowest account does.** Bank and Indexa data
+are at most a day or two behind (Indexa stops on Friday over a weekend) and
+manual balances arrive once a month, so on 12 December a deposit made on the 5th
+would show as a cost with no gain until the funds account is updated. A bank
+whose consent has lapsed, which the sync skips, would hide the other side of a
+transfer the same way. The window therefore ends at the *oldest latest-snapshot
+date among every non-archived bank account, Indexa account and tracked manual
+account* (the cut date), and the card names the account that sets it: "as of
+30 Nov, waiting for 'Funds'". A lapsed bank consent holds it back until the
+account is re-authorized or archived. Data after that date is not used by this
+tab yet (the Balance tab still shows it). In early January the cut date can
+still be in the previous year: the selector then opens on the year that
+contains the cut date, and a later year shows only the waiting note, no chart.
 
 **Window edges are labelled.** That rule only covers the running year. At the
 start and the end of any year, the card names each tracked manual account whose
@@ -270,7 +272,12 @@ edge (see [the date of an entry](#recording-money-moved-manual-accounts)).
 A manual account in the investment or crypto category that is not tracked yet
 is listed with a "Start tracking" button, because deposits to an untracked
 account read as costs (see the limits below); any other manual account can opt
-in from its own menu. Indexa accounts need no button: the import tracks them. A tracked manual
+in from its own menu. Indexa accounts need no button: the import tracks them.
+Opting in can be undone: **"Stop tracking"** (manual accounts only) deletes the
+account's tracking row and its flows in one transaction, after a confirmation
+that says every year since the baseline changes, because its deposits read as
+costs again. It is also the way out for an account opted in by mistake (a car),
+which archiving would refuse while it holds a value. A tracked manual
 account that gained a lot but has no money moved this year says so, which is
 the quickest way to spot a forgotten deposit.
 
@@ -284,7 +291,14 @@ The monthly **Update value** form gets two optional fields under the value:
 - **Tax withheld**, shown only when the amount is negative.
 
 Leave them empty and nothing is recorded, so the monthly routine is the same
-as today plus one number when money moved.
+as today plus one number when money moved. The fields parse an empty string as
+none, as `deserialize_optional_id` already does for ids in
+`balance_evolution.rs` (a plain `Option<f64>` fails on the `amount=` an empty
+number input posts), and an amount of 0 counts as empty, because the schema
+refuses a flow of 0. A rejected amount or tax (tax on a deposit, tax above the
+withdrawal) returns a visible error and writes nothing, snapshot included:
+`manual_value_submit` today logs a failed write and redirects as if it had
+worked, which would lose the month's balance without a word.
 
 Saving the form is **idempotent per date**, like the balance it sits next to:
 the flow is written in the same transaction as the snapshot (both or neither),
@@ -456,9 +470,9 @@ nothing held in memory beyond a request.
   `call_script` like Balance, and the flow create and delete handlers. Every
   handler checks that the account belongs to the user and is tracked, since an
   account id in a form is user input.
-- `ops.rs`: `record_investment_flow` and `track_investment` (manual accounts;
-  the Indexa import creates its own row), called by both the handlers and the
-  command bar ("deposited 500 into Funds"). `record_investment_flow` **refuses
+- `ops.rs`: `record_investment_flow`, `track_investment` and
+  `untrack_investment` (the last two for manual accounts; the Indexa import
+  creates its own row), called by both the handlers and the command bar ("deposited 500 into Funds"). `record_investment_flow` **refuses
   a hand-typed flow on an Indexa account**, with no exception: its flows come
   from the API, and the same deposit would be counted twice.
 - Handlers escape every string they print (account names, flow notes) with
@@ -481,7 +495,11 @@ nothing held in memory beyond a request.
   that account's import**: the transaction rolls back to the previous state and
   the failure is logged and notified like any other sync failure. It is not
   skipped, because a skipped row would leave a flow out and read as a gain.
-  `backfill_indexa_history` and `sync_indexa_account` both call it. `/portfolio`
+  `backfill_indexa_history` and `sync_indexa_account` both call it.
+  `record_balance_snapshot` becomes generic over the executor (`impl
+  sqlx::SqliteExecutor<'_>`; existing callers keep passing `&pool`), so the
+  import and the bank closing 0 can run it inside their transaction instead of
+  committing snapshot by snapshot. `/portfolio`
   is no longer called, so `get_portfolio`, `Portfolio` and its parse test are
   deleted, and the text that says only `/portfolio` is called goes with them:
   the module comment in `indexa.rs`, the doc comment on `sync_indexa_account`,
@@ -499,7 +517,7 @@ nothing held in memory beyond a request.
 | A deposit is entered twice | The opposite error, same size. Saving the form again for the same date replaces its flow, so only a deposit re-entered under a *different* date, or in "Money moved" as well as the form, can double; both show in the Money moved list |
 | A bank account is archived | If its latest value is not 0, archiving asks for confirmation and records a closing 0, because archiving stops its data and a frozen 5,000 would read as earnings forever. Once it is 0 nothing changes: the engine does not filter on `archived`, so closed years keep their numbers |
 | A tracked investment account is archived | Refused while its value is not 0: type 0 and the withdrawal in Update value first, or, for Indexa, let the import bring it to 0 |
-| A closed Indexa account that no longer answers | Its import fails and is notified, it keeps its last value and stays un-archived (archiving it is refused), so the numbers stay honest. Deleting it would rewrite closed years |
+| A closed Indexa account that no longer answers | Its import fails and is notified; it keeps its last value and stays un-archived (archiving it is refused). **The numbers are wrong by that value**: the money that reached the bank reads as earnings in every later window, and nothing can be typed to fix it. Deleting the account only rewrites closed years. Phase 0 asks what Indexa returns for a closed account (zeros would make this row disappear) before any exit is designed |
 | A closed bank account is unarchived | Its closing 0 stays, and the balance it comes back with reads as earnings in the month of the first sync. Rare, and not handled |
 | A bank or tracked investment account is deleted | Delete cascades its snapshots, transactions and flows, so closed years that included it change. The confirmation for those accounts says so and points to archiving, which keeps the history |
 | A window with no bank data (before the first bank account was linked) | Only the change in balances, unsplit; the card says "no bank data before <date>" instead of calling an Indexa deposit earnings |
@@ -507,10 +525,12 @@ nothing held in memory beyond a request.
 | A manual entry is not dated on 31 Dec (or 1 Jan) and money moved after it | A deposit between the last entry and the year edge has left the bank but is not in the value, so it moves from one year to the next. The card names the account and its last entry date at each edge |
 | The Indexa import failed when the account was linked | The account is untracked until the next daily run, which tracks it from the earliest date in `/performance` and upserts the missing snapshots, so the first month does not show the whole balance as gain |
 | It is mid-month and a manual account is not yet updated | The tab ends at that account's last entry and says so, instead of showing the recent deposit as a cost |
+| A bank consent has lapsed | The sync skips the account, so the tab ends at its last snapshot and names it ("waiting for 'Bank A'") until it is re-authorized or archived, instead of showing a transfer's second leg without its first |
 | A *traspaso* in transit across a month end (a few days) | Enter each leg on the day it shows in that account's balance. Earnings − costs dips by the amount for that month and recovers the next; the year is unaffected unless the month end is 31 December |
 | Bank and provider disagree on the date of a transfer by a day or two | The amount can sit in the neighbouring month; a year total is unaffected unless the date straddles 31 December |
 | Balance typed a few days late with the wrong as-of date | The month's gain lands in the next month: see "the date of an entry" above |
 | An investment account is not tracked | Deposits to it leave the bank and are not flows, so they read as costs. The tab lists untracked manual accounts of the investment or crypto category with a "Start tracking" button; Indexa accounts are tracked by their first import |
+| An account is opted in by mistake | "Stop tracking" deletes its row and flows after a confirmation; its deposits read as costs again in every year since the baseline |
 | A tracked account in a non-EUR currency | Skipped, like the aggregated balance, so its deposits read as costs too |
 | Indexa unreachable, or a daily run missed | The next run reads the whole `/performance` series and upserts the missing snapshots and replaces the flows in one transaction, so a missed month end heals and a failed run leaves the previous state whole. Carry-forward alone would leave a stale value next to a late flow: a fake loss in one month and a fake gain in the next |
 | A taxed withdrawal on Indexa before phase 0 has seen one | Its tax is left at 0 rather than guessed (see the open question below). Until it is checked, the tax reads as a cost of the year if `outflows` is gross, or as a loss in the gain if it is net, by the size of the tax; compare the two figures when checking |
@@ -578,6 +598,10 @@ not whether it is needed:
   and parsed in full once per account per day. If that is too much for the 4 GB
   machine, the import could fetch a trailing window and replace only the flow
   rows inside it.
+- What do `/performance` and the daily sync return for an emptied or closed
+  Indexa account: zeros, a status, or an error? Only an error leaves the account
+  stuck at its last value (see the failure table), and only then does it need an
+  exit like the traspaso question's; with zeros the import reaches 0 by itself.
 - Does a *traspaso* into or out of the Indexa account appear in `inflows` or
   `outflows`? Its Indexa leg can only come from the import, because a
   hand-typed flow on that account is refused; the other leg is typed on the
@@ -594,7 +618,8 @@ Each phase ships on its own and is useful without the next one.
    `return.net_amounts` with the daily figures and `return.pl` with the gain
    the identity would give; look for a withdrawal to see whether `outflows`
    includes the tax, and for a traspaso into or out of Indexa to see whether it
-   shows as an inflow or outflow; check that the row with the greatest date in
+   shows as an inflow or outflow, and for what an emptied or closed account
+   returns if one exists (otherwise Indexa's support can say); check that the row with the greatest date in
    `portfolios[]` is the latest valuation (not necessarily today's: a weekend
    ends on Friday) and that its `total_amount` equals what `/portfolio` returns
    on the same day, because the import takes the cached balance from it; and
@@ -620,8 +645,11 @@ Each phase ships on its own and is useful without the next one.
    and flow ids are refused (404, not a silent empty page); names and notes are
    escaped; amount, date and tax validation (tax on a deposit, tax above the
    withdrawal, a negative tax); saving the Update value form twice for one date
-   leaves one flow, a failing flow insert leaves no new snapshot, and an empty
-   amount on a date that already holds a flow leaves it; the script's data
+   leaves one flow, a failing flow insert leaves no new snapshot, an empty amount
+   and tax (posted as empty strings) save the balance, and on a date that
+   already holds a flow they leave it; a rejected tax returns an error and
+   writes no snapshot; "Stop tracking" removes the row and the flows, after
+   which the account archives in one click; the script's data
    attributes are rendered; a hand-typed flow on an Indexa account is refused;
    `default_entry_date`; the delete confirmation naming the rewrite for a bank
    or tracked account and not for a car. Archiving: a non-zero bank account
@@ -644,7 +672,8 @@ Each phase ships on its own and is useful without the next one.
    its baseline), an account opened in July (the split must still cover January
    to June) with its first-year return, an existing account added in March (the
    answer "no" must write no flow), the current year ending at the oldest
-   manual entry and, in early January, the cut date falling in the previous
+   latest snapshot (a stale bank account sets it, and is named) and, in early
+   January, the cut date falling in the previous
    year, a bank series that is flat-padded back to the window start (the
    baseline must come from the query, not the series), a bank account linked
    after a closed year (that year keeps its split), a negative baseline, Indexa
@@ -670,5 +699,6 @@ Each phase ships on its own and is useful without the next one.
    until phase 1 has been used for a few months.
 
 Docs touched when it ships: `docs/requirements.md`, `docs/architecture.md`
-(the Indexa section, which stops saying only `/portfolio` is called), the LeanFin
-README and its screenshots.
+(the Indexa section, which stops saying only `/portfolio` is called, and the
+LeanFin route list, whose archive line changes and which gains the Invest
+routes), the LeanFin README and its screenshots.
