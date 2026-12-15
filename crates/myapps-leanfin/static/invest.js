@@ -144,11 +144,6 @@
         });
     }
 
-    window.showInvestEmpty = function () {
-        Object.keys(charts).forEach(function (k) { charts[k].destroy(); });
-        charts = {};
-    };
-
     window.updateInvestCharts = function (p) {
         payload = p;
         fillSelect(document.getElementById('invest-account'), p.accounts, true);

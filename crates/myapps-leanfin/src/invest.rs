@@ -673,7 +673,15 @@ fn money_moved_card(
                 note = f
                     .note
                     .as_deref()
-                    .map(|n| format!(r#" <span class="text-secondary">{}</span>"#, html_escape(n)))
+                    .map(|n| {
+                        // The two notes the app writes itself are shown in the user's language.
+                        let n = match n {
+                            ops::OPENING_NOTE => t.inv_note_opening,
+                            ops::TRANSFER_NOTE => t.inv_note_transfer,
+                            other => other,
+                        };
+                        format!(r#" <span class="text-secondary">{}</span>"#, html_escape(n))
+                    })
                     .unwrap_or_default(),
                 tone = tone(f.amount),
                 amount = signed(f.amount),
@@ -1576,7 +1584,7 @@ async fn suggestion_confirm(
                     amount: p.amount,
                     tax: 0.0,
                     source: "manual",
-                    note: Some("bank transfer"),
+                    note: Some(ops::TRANSFER_NOTE),
                 };
                 ops::record_investment_flow(&mut tx, user_id.0, &flow).await?;
                 sqlx::query_scalar("SELECT last_insert_rowid()")

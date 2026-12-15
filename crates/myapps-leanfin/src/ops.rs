@@ -331,7 +331,9 @@ pub async fn untrack_investment(
 }
 
 /// Marks the deposit made when tracking starts; distinct enough that a typed note never collides.
-const OPENING_NOTE: &str = "opening deposit (added when tracking started)";
+pub(crate) const OPENING_NOTE: &str = "opening deposit (added when tracking started)";
+/// Note of a flow confirmed from a bank-transfer suggestion.
+pub(crate) const TRANSFER_NOTE: &str = "bank transfer";
 
 /// Find a tracked manual account of the user by name, case-insensitively.
 async fn tracked_account_by_name(
