@@ -1461,10 +1461,11 @@ pub(crate) async fn pending_suggestions(
                   r.account_id, COALESCE(ia.account_name, ia.bank_name) AS account
            FROM leanfin_transactions t
            JOIN leanfin_accounts ba ON ba.id = t.account_id AND ba.user_id = ?1 AND ba.account_type = 'bank'
+                                       AND COALESCE(ba.balance_currency, 'EUR') = 'EUR'
            JOIN leanfin_investment_rules r ON r.user_id = ?1
            JOIN leanfin_investments i ON i.account_id = r.account_id
            JOIN leanfin_accounts ia ON ia.id = r.account_id
-           WHERE t.amount < 0 AND t.date >= ?2 AND t.date > i.tracked_since
+           WHERE t.amount < 0 AND t.date >= ?2 AND t.date <= ?3 AND t.date > i.tracked_since
              AND NOT EXISTS (SELECT 1 FROM leanfin_investment_suggestions_done d WHERE d.transaction_id = t.id)
              AND (instr(lower(t.description), lower(r.pattern)) > 0
                   OR instr(lower(COALESCE(t.counterparty, '')), lower(r.pattern)) > 0)
@@ -1476,6 +1477,7 @@ pub(crate) async fn pending_suggestions(
     )
     .bind(user_id)
     .bind(format!("{year}-01-01"))
+    .bind(format!("{year}-12-31"))
     .fetch_all(pool)
     .await?;
 

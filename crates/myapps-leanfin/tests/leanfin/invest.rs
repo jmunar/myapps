@@ -1497,3 +1497,53 @@ async fn a_flow_before_the_start_date_is_stored_but_labelled_as_not_counted() {
     let page = app.server.get("/leanfin/invest/data").await.text();
     assert_eq!(page.matches("not counted").count(), 1, "{page}");
 }
+
+#[tokio::test]
+async fn suggestions_skip_foreign_currency_banks_and_other_years() {
+    let (app, uid) = app().await;
+    let funds = manual(&app.pool, uid, "Funds").await;
+    snap(
+        &app.pool,
+        funds,
+        today() - Duration::days(400),
+        1000.0,
+        "MANUAL",
+    )
+    .await;
+    track(&app.pool, funds, today() - Duration::days(400)).await;
+    sqlx::query("INSERT INTO leanfin_investment_rules (user_id, pattern, account_id) VALUES (?, 'fundsco', ?)")
+        .bind(uid)
+        .bind(funds)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let gbp = account(&app.pool, uid, "Bank GBP", "bank", "").await;
+    sqlx::query("UPDATE leanfin_accounts SET balance_currency = 'GBP' WHERE id = ?")
+        .bind(gbp)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let eur = account(&app.pool, uid, "Bank EUR", "bank", "").await;
+    for (acc, ext, date, desc) in [
+        (gbp, "g", today(), "To FundsCo GBP"),
+        (eur, "o", today() - Duration::days(400), "To FundsCo OLD"),
+    ] {
+        sqlx::query(
+            "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description) \
+             VALUES (?, ?, ?, -100, 'EUR', ?)",
+        )
+        .bind(acc)
+        .bind(ext)
+        .bind(iso(date))
+        .bind(desc)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    }
+    // The old transfer shows only when its own year is viewed; the GBP one never.
+    let page = app.server.get("/leanfin/invest/data").await.text();
+    assert!(
+        !page.contains("FundsCo GBP") && !page.contains("FundsCo OLD"),
+        "{page}"
+    );
+}
