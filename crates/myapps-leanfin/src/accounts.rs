@@ -1122,15 +1122,7 @@ struct ManualValueForm {
 /// An optional amount: empty is none, 0 counts as empty (the schema refuses a
 /// flow of 0), anything that is not a number is an error.
 fn optional_amount(s: &str) -> Result<Option<f64>, ()> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Ok(None);
-    }
-    let v: f64 = s.replace(',', ".").parse().map_err(|_| ())?;
-    if !v.is_finite() {
-        return Err(());
-    }
-    Ok((v.abs() >= 0.005).then_some(v))
+    Ok(crate::invest::parse_opt_f64(s)?.filter(|v| v.abs() >= 0.005))
 }
 
 async fn manual_value_submit(

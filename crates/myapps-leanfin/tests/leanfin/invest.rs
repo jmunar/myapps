@@ -1547,3 +1547,36 @@ async fn suggestions_skip_foreign_currency_banks_and_other_years() {
         "{page}"
     );
 }
+
+#[tokio::test]
+async fn rules_match_accented_text_in_any_case() {
+    let (app, uid) = app().await;
+    let funds = manual(&app.pool, uid, "Funds").await;
+    snap(
+        &app.pool,
+        funds,
+        today() - Duration::days(60),
+        1000.0,
+        "MANUAL",
+    )
+    .await;
+    track(&app.pool, funds, today() - Duration::days(60)).await;
+    sqlx::query("INSERT INTO leanfin_investment_rules (user_id, pattern, account_id) VALUES (?, 'Aportación', ?)")
+        .bind(uid)
+        .bind(funds)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let bank = account(&app.pool, uid, "Bank A", "bank", "").await;
+    sqlx::query(
+        "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description) \
+         VALUES (?, 'x', ?, -100, 'EUR', 'APORTACIÓN MENSUAL')",
+    )
+    .bind(bank)
+    .bind(iso(today() - Duration::days(1)))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let page = app.server.get("/leanfin/invest/data").await.text();
+    assert!(page.contains("APORTACIÓN MENSUAL"), "{page}");
+}

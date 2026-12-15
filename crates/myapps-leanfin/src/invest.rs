@@ -101,7 +101,7 @@ fn parse_date(s: &str) -> Option<NaiveDate> {
 
 /// An optional number as a form posts it: empty is none, a comma decimal is
 /// accepted, anything else that is not a number is an error.
-fn parse_opt_f64(s: &str) -> Result<Option<f64>, ()> {
+pub(crate) fn parse_opt_f64(s: &str) -> Result<Option<f64>, ()> {
     let s = s.trim();
     if s.is_empty() {
         return Ok(None);
@@ -445,6 +445,7 @@ async fn build(
         "points": report.points,
         "flows": flows
             .iter()
+            .filter(|f| !f.ignored)
             .map(|f| serde_json::json!({"date": f.date, "account": f.account, "amount": f.amount, "tax": f.tax}))
             .collect::<Vec<_>>(),
         "trackedManual": tracked_manual.iter().map(|a| (a.id, a.name.clone())).collect::<Vec<_>>(),
@@ -1437,6 +1438,8 @@ struct Candidate {
     description: String,
     account_id: i64,
     account: String,
+    counterparty: String,
+    pattern: String,
 }
 
 fn month_index(d: &str) -> Option<i32> {
@@ -1458,7 +1461,8 @@ pub(crate) async fn pending_suggestions(
 ) -> Result<Vec<Pending>, sqlx::Error> {
     let candidates: Vec<Candidate> = sqlx::query_as(
         r#"SELECT t.id AS txn_id, t.date, t.amount, t.description,
-                  r.account_id, COALESCE(ia.account_name, ia.bank_name) AS account
+                  r.account_id, COALESCE(ia.account_name, ia.bank_name) AS account,
+                  COALESCE(t.counterparty, '') AS counterparty, r.pattern
            FROM leanfin_transactions t
            JOIN leanfin_accounts ba ON ba.id = t.account_id AND ba.user_id = ?1 AND ba.account_type = 'bank'
                                        AND COALESCE(ba.balance_currency, 'EUR') = 'EUR'
@@ -1467,13 +1471,7 @@ pub(crate) async fn pending_suggestions(
            JOIN leanfin_accounts ia ON ia.id = r.account_id
            WHERE t.amount < 0 AND t.date >= ?2 AND t.date <= ?3 AND t.date > i.tracked_since
              AND NOT EXISTS (SELECT 1 FROM leanfin_investment_suggestions_done d WHERE d.transaction_id = t.id)
-             AND (instr(lower(t.description), lower(r.pattern)) > 0
-                  OR instr(lower(COALESCE(t.counterparty, '')), lower(r.pattern)) > 0)
-           -- A transfer matching two rules goes to the first one (bare columns take
-           -- the row of MIN), not to whichever SQLite meets first.
-           GROUP BY t.id HAVING r.id = MIN(r.id)
-           ORDER BY t.date DESC, t.id DESC
-           LIMIT 50"#,
+           ORDER BY t.date DESC, t.id DESC, r.id"#,
     )
     .bind(user_id)
     .bind(format!("{year}-01-01"))
@@ -1481,8 +1479,22 @@ pub(crate) async fn pending_suggestions(
     .fetch_all(pool)
     .await?;
 
+    // Matched here, not in SQL: SQLite's lower() folds ASCII only, so "Aportación"
+    // would never meet "APORTACIÓN". Rows come rule-by-rule per transfer, so the
+    // first match is the first rule.
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for c in candidates {
+        let p = c.pattern.to_lowercase();
+        if !(c.description.to_lowercase().contains(&p)
+            || c.counterparty.to_lowercase().contains(&p))
+            || !seen.insert(c.txn_id)
+        {
+            continue;
+        }
+        if out.len() >= 50 {
+            break;
+        }
         let amount = -c.amount;
         let flows: Vec<(i64, String, f64, String)> = sqlx::query_as(
             "SELECT id, date, amount, source FROM leanfin_investment_flows WHERE account_id = ? AND source != 'indexa'",

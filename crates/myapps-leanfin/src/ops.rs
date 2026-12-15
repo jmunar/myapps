@@ -281,12 +281,11 @@ pub async fn track_investment(
     .await?;
     if let Some((first_date, value)) = opening {
         // Re-answering "yes" must not stack a second opening deposit.
-        sqlx::query(
-            "DELETE FROM leanfin_investment_flows WHERE account_id = ? AND note = 'opening'",
-        )
-        .bind(account_id)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("DELETE FROM leanfin_investment_flows WHERE account_id = ? AND note = ?")
+            .bind(account_id)
+            .bind(OPENING_NOTE)
+            .execute(&mut *tx)
+            .await?;
         if value > 0.0 {
             let flow = NewFlow {
                 account_id,
@@ -294,7 +293,7 @@ pub async fn track_investment(
                 amount: value,
                 tax: 0.0,
                 source: "manual",
-                note: Some("opening"),
+                note: Some(OPENING_NOTE),
             };
             record_investment_flow(&mut tx, user_id, &flow).await?;
         }
@@ -331,21 +330,29 @@ pub async fn untrack_investment(
     Ok(())
 }
 
+/// Marks the deposit made when tracking starts; distinct enough that a typed note never collides.
+const OPENING_NOTE: &str = "opening deposit (added when tracking started)";
+
 /// Find a tracked manual account of the user by name, case-insensitively.
 async fn tracked_account_by_name(
     pool: &SqlitePool,
     user_id: i64,
     name: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT a.id FROM leanfin_accounts a JOIN leanfin_investments i ON i.account_id = a.id \
-         WHERE a.user_id = ? AND a.archived = 0 \
-           AND lower(COALESCE(a.account_name, a.bank_name)) = lower(?)",
+    // Compared in Rust: SQLite's lower() folds ASCII only.
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT a.id, COALESCE(a.account_name, a.bank_name) FROM leanfin_accounts a \
+         JOIN leanfin_investments i ON i.account_id = a.id \
+         WHERE a.user_id = ? AND a.archived = 0 ORDER BY a.id",
     )
     .bind(user_id)
-    .bind(name)
-    .fetch_optional(pool)
-    .await
+    .fetch_all(pool)
+    .await?;
+    let name = name.to_lowercase();
+    Ok(rows
+        .into_iter()
+        .find(|(_, n)| n.to_lowercase() == name)
+        .map(|(id, _)| id))
 }
 
 // ── Command integration ─────────────────────────────────────
