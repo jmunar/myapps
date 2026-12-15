@@ -190,12 +190,17 @@ the value already contains them.
   the link handler only logs a failed history backfill and never retries it, so
   an account would otherwise be tracked from its link day with a balance of 0
   behind it, and its whole balance would read as gain in the first month. The
-  import sets it on every run and also upserts any missing snapshots, which
-  repairs that case.
+  import writes it when it creates the row and afterwards only moves it
+  **earlier** (`MIN(old, new)`), so a response that ever starts later, such as a
+  trailing window, cannot roll a closed year's baseline forward; it also
+  upserts any missing snapshots, which repairs that case.
 - **Manual account:** you pick it when you opt the account in, defaulting to
   the last entry before 1 January, so "this year" works at once. Last year can
-  be filled in later by moving the date back and adding that year's flows.
-  When there is no entry on or before the date, the app cannot tell an account
+  be filled in later with **"Change start date"**, next to "Stop tracking": it
+  moves the date and deletes nothing, because older flows are stored as typed
+  and only ignored by the engine until the date reaches them, so moving it
+  back makes them count and you then add that year's flows.
+  When there is no entry on or before the date (at opt-in or after a move), the app cannot tell an account
   *opened* this year from one you only *started typing into LeanFin* this year,
   so it asks: "Was this account funded from your bank after this date?" Yes:
   tracked from the day before its first entry, and that first value is
@@ -203,8 +208,12 @@ the value already contains them.
   written. Guessing would count an existing 10,000 account added in March as
   10,000 of earnings.
 - **Bank account:** the same rule, without the question. Its baseline date is
-  the earlier of its first snapshot and its earliest transaction, and its value
-  is the balance on that date; what happened before is not seen. The engine
+  the earlier of its first snapshot and the earliest transaction **linked to
+  that snapshot**, and its value is the balance on that date; what happened
+  before is not seen. Linked ones only, because `myapps backfill` inserts older
+  transactions linked to the latest snapshot, and the balance walk never reads
+  those, so counting them would move the baseline into months the series
+  cannot rebuild. The engine
   takes this from a query, **not** from `get_balance_series`, which pads flat
   points back to the start of the requested window and would make an account
   linked in June look known since 1 January. Otherwise an account linked in
@@ -353,7 +362,7 @@ Nothing to type, and no button. The **import** reads `/performance` and, in one
 transaction per account, upserts the snapshots, replaces the account's Indexa
 flows, updates the cached balance, and **creates the `leanfin_investments` row
 if it is missing**, with *tracked since* set to the day before the earliest date
-in the response. It runs when an account is linked and in the daily sync, so
+in the response (afterwards it only ever moves earlier). It runs when an account is linked and in the daily sync, so
 every Indexa account is tracked from its first run: one linked while Indexa was
 unreachable is picked up by the next daily run, and yours, already linked, by
 the first daily run after this ships. Because it reads the whole series and
@@ -490,14 +499,21 @@ nothing held in memory beyond a request.
   `call_script` like Balance, and the flow create and delete handlers. Every
   handler checks that the account belongs to the user and is tracked, since an
   account id in a form is user input.
-- `ops.rs`: `record_investment_flow`, `track_investment` and
+- `ops.rs`: `record_investment_flow`, `track_investment(account, date)` (an
+  upsert on *tracked since*, so it also serves "Change start date") and
   `untrack_investment` (the last two for manual accounts; the Indexa import
-  creates its own row), called by both the handlers and the command bar ("deposited 500 into Funds"). `record_investment_flow` **refuses
-  a hand-typed flow on an Indexa account**: its flows come from the API, and the
+  creates its own row), called by both the handlers and the command bar ("deposited 500 into Funds"). `record_investment_flow` takes an executor and a `source`,
+  like `record_balance_snapshot`, so the Update value form can run it inside the
+  snapshot's transaction: the command bar and the Money moved card pass
+  `manual`; the form passes `form` and its open transaction, and for `form` the
+  function first deletes that date's `form` rows. The rules (tracked, tax) live
+  once. It **refuses a hand-typed flow on an Indexa account**: its flows come from the API, and the
   same deposit would be counted twice. The only exception is the closed-account
   archive above, if it is built.
 - Handlers escape every string they print (account names, flow notes) with
-  `components::html_escape`.
+  `components::html_escape`, except in `<option>` bodies, which are not a safe
+  sink for it (see AGENTS.md): the account dropdown is filled by `invest.js`
+  from the JSON payload with `new Option(name, id)`, which sets text, not HTML.
 - `static/invest.js` reads its base path and options from data attributes and
   its data from a `call_script` payload. A test asserts the attributes are
   still rendered. Classes are prefixed `leanfin-invest-`, the table uses the
@@ -509,8 +525,9 @@ nothing held in memory beyond a request.
   account's `indexa` flows (one row per day and direction, so no unique index
   is needed), sets the cached `balance_amount` from the row with the greatest
   date (the last row is the latest valuation, not necessarily today's: a
-  weekend ends on Friday), and creates or updates the `leanfin_investments`
-  row first, because the flows reference it. `PortfolioPoint` gains `inflows`, `outflows` and `tax_outflows` as
+  weekend ends on Friday), and creates the `leanfin_investments`
+  row first (or moves its *tracked since* earlier, never later), because the
+  flows reference it. `PortfolioPoint` gains `inflows`, `outflows` and `tax_outflows` as
   `Option<f64>` read with `unwrap_or(0.0)`, as `Returns` does (`#[serde(default)]`
   covers a missing key but not a `null`), so a missing or null field reads as 0
   instead of failing the whole parse. A row the database refuses, or an empty `portfolios`, **fails
@@ -529,7 +546,9 @@ nothing held in memory beyond a request.
   logging, sync diagram). `get_performance` calls `save_payload` **only when the
   status is an error or the parse fails**: a daily success would keep a whole
   valuation history per account per day for 120 days in `leanfin_api_payloads`
-  on a 4 GB machine, but a failed import should leave its body to read. That
+  on a 4 GB machine, but a failed fetch or parse should leave its body to read. The import's own
+  failures (a refused row, an empty `portfolios`) happen after the text is
+  gone, so its error names the day and the row's values instead. That
   keeps `save_payload` and the `pool` and `account_id` parameters in use, so
   clippy's `-D warnings` has nothing to flag after `get_portfolio` goes.
 
@@ -621,7 +640,7 @@ not whether it is needed:
 - How big is a `/performance` response for your oldest account? It is fetched
   and parsed in full once per account per day. If that is too much for the 4 GB
   machine, the import could fetch a trailing window and replace only the flow
-  rows inside it.
+  rows inside it (*tracked since* only moves earlier, so it is safe).
 - What do `/performance` and the daily sync return for an emptied or closed
   Indexa account: zeros, a status, or an error? Only an error leaves the account
   stuck at its last value and the tab stuck on its date (see the failure table),
@@ -680,7 +699,10 @@ Each phase ships on its own and is useful without the next one.
    CSV import's success page on a tracked account saying no money moved was
    recorded;
    `default_entry_date`; the delete confirmation naming the rewrite for a bank
-   or tracked account and not for a car. Archiving: a non-zero bank account
+   or tracked account and not for a car; "Change start date" moving back and
+   making an older stored flow count without deleting any; a bank whose older
+   transactions were linked by a backfill keeping its baseline at the first
+   snapshot's range; the account dropdown names arriving as text, not HTML. Archiving: a non-zero bank account
    closes with a 0 (or a typed final balance, frozen) written as an upsert and
    the cached `balance_amount` set to it,
    on an account that has a linked transaction and a same-day snapshot, and on
