@@ -1274,3 +1274,105 @@ async fn a_tax_a_hair_over_the_withdrawal_is_refused_with_a_message() {
             .contains("error=tax_large")
     );
 }
+
+#[tokio::test]
+async fn a_non_eur_account_cannot_be_tracked() {
+    let (app, uid) = app().await;
+    let id = manual(&app.pool, uid, "Dollars").await;
+    sqlx::query("UPDATE leanfin_accounts SET balance_currency = 'USD' WHERE id = ?")
+        .bind(id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    snap(&app.pool, id, today(), 10.0, "MANUAL").await;
+    let page = app
+        .server
+        .post(&format!("/leanfin/accounts/{id}/track"))
+        .form(&serde_json::json!({"since": iso(today()), "funded": ""}))
+        .await
+        .text();
+    assert!(page.contains("Only EUR accounts can be tracked"));
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM leanfin_investments WHERE account_id = ?")
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn a_zero_dividend_removes_the_dates_dividends_and_empty_leaves_them() {
+    let (app, uid) = app().await;
+    let id = manual(&app.pool, uid, "Shares").await;
+    snap(
+        &app.pool,
+        id,
+        today() - Duration::days(60),
+        1000.0,
+        "MANUAL",
+    )
+    .await;
+    track(&app.pool, id, today() - Duration::days(60)).await;
+    let d = iso(today());
+    let post = |div: &str| {
+        post_value(
+            &app,
+            id,
+            serde_json::json!({"value": "1100", "date": d, "deposit": "", "tax": "", "dividends": div}),
+        )
+    };
+    let count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM leanfin_investment_dividends WHERE account_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(post("30").await, StatusCode::SEE_OTHER);
+    assert_eq!(post("").await, StatusCode::SEE_OTHER);
+    assert_eq!(count().await, 1, "an empty field removed the dividends");
+    assert_eq!(post("0").await, StatusCode::SEE_OTHER);
+    assert_eq!(count().await, 0, "an explicit 0 did not remove them");
+}
+
+#[tokio::test]
+async fn a_transfer_matching_two_rules_goes_to_the_first() {
+    let (app, uid) = app().await;
+    let a = manual(&app.pool, uid, "Funds A").await;
+    let b = manual(&app.pool, uid, "Funds B").await;
+    for id in [a, b] {
+        snap(
+            &app.pool,
+            id,
+            today() - Duration::days(60),
+            1000.0,
+            "MANUAL",
+        )
+        .await;
+        track(&app.pool, id, today() - Duration::days(60)).await;
+    }
+    let bank = account(&app.pool, uid, "Bank G", "bank", "").await;
+    snap(&app.pool, bank, today(), 5000.0, "ITAV").await;
+    sqlx::query(
+        "INSERT INTO leanfin_transactions (account_id, external_id, date, amount, currency, description) \
+         VALUES (?, 'x', ?, -80, 'EUR', 'to AlphaBeta')",
+    )
+    .bind(bank)
+    .bind(iso(today() - Duration::days(1)))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    for (pattern, target) in [("alpha", a), ("beta", b)] {
+        app.server
+            .post("/leanfin/invest/rules")
+            .form(&serde_json::json!({"pattern": pattern, "account_id": target, "year": ""}))
+            .expect_failure()
+            .await;
+    }
+    let page = app.server.get("/leanfin/invest/data").await.text();
+    assert_eq!(page.matches("to AlphaBeta").count(), 1, "suggested twice");
+    assert!(page.contains("80.00 → Funds A"), "{page}");
+}

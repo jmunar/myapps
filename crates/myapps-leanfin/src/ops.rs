@@ -54,6 +54,9 @@ pub enum InvestError {
     IndexaManaged,
     /// Only manual accounts opt in by hand.
     NotManual,
+    /// The engine sums EUR only, so a tracked account in another currency would
+    /// vanish from every figure and its deposits would read as costs.
+    NotEur,
     /// Imported flows are read-only.
     ReadOnly,
     ZeroAmount,
@@ -73,6 +76,9 @@ impl std::fmt::Display for InvestError {
                 "Indexa deposits and withdrawals are imported; they cannot be typed."
             }
             Self::NotManual => "Only manual accounts can be tracked by hand.",
+            Self::NotEur => {
+                "Only EUR accounts can be tracked; other currencies are left out of the figures."
+            }
             Self::ReadOnly => "Imported flows cannot be changed.",
             Self::ZeroAmount => "The amount cannot be 0.",
             Self::TaxOnDeposit => "Tax can only be withheld on a withdrawal.",
@@ -220,17 +226,18 @@ pub async fn track_investment(
     since: NaiveDate,
     funded_after: Option<bool>,
 ) -> Result<Tracking, InvestError> {
-    let kind: Option<String> = sqlx::query_scalar(
-        "SELECT account_type FROM leanfin_accounts WHERE id = ? AND user_id = ?",
+    let kind: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT account_type, balance_currency FROM leanfin_accounts WHERE id = ? AND user_id = ?",
     )
     .bind(account_id)
     .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    match kind.as_deref() {
+    match kind {
         None => return Err(InvestError::NotTracked),
-        Some("manual") => {}
-        Some(_) => return Err(InvestError::NotManual),
+        Some((t, _)) if t != "manual" => return Err(InvestError::NotManual),
+        Some((_, Some(c))) if !c.eq_ignore_ascii_case("EUR") => return Err(InvestError::NotEur),
+        Some(_) => {}
     }
     let fmt = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
     let has_before: bool = sqlx::query_scalar(

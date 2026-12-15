@@ -1198,6 +1198,15 @@ async fn manual_value_submit(
             };
             super::ops::record_investment_flow(&mut tx, user_id.0, &flow).await?;
         }
+        if dividends.is_none() && !form.dividends.trim().is_empty() {
+            // An explicit 0 removes the date's dividends (there is no card to
+            // delete them from); an empty field leaves them alone.
+            sqlx::query("DELETE FROM leanfin_investment_dividends WHERE account_id = ? AND date = ?")
+                .bind(account_id)
+                .bind(&day)
+                .execute(&mut *tx)
+                .await?;
+        }
         if let Some(amount) = dividends {
             sqlx::query(
                 "INSERT INTO leanfin_investment_dividends (account_id, date, amount) VALUES (?, ?, ?) \

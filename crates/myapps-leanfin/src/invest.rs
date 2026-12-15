@@ -119,6 +119,7 @@ fn error_code(e: &InvestError) -> &'static str {
         InvestError::NotTracked => "not_tracked",
         InvestError::IndexaManaged => "indexa",
         InvestError::NotManual => "not_manual",
+        InvestError::NotEur => "not_eur",
         InvestError::ReadOnly => "read_only",
         InvestError::ZeroAmount => "zero",
         InvestError::TaxOnDeposit => "tax_deposit",
@@ -139,6 +140,7 @@ fn error_code_text(lang: Lang, code: &str) -> &'static str {
         "not_tracked" => t.inv_err_not_tracked,
         "indexa" => t.inv_err_indexa,
         "not_manual" => t.inv_err_not_manual,
+        "not_eur" => t.inv_err_not_eur,
         "read_only" => t.inv_err_read_only,
         "zero" => t.inv_err_zero,
         "tax_deposit" => t.inv_err_tax_deposit,
@@ -1456,7 +1458,9 @@ pub(crate) async fn pending_suggestions(
              AND NOT EXISTS (SELECT 1 FROM leanfin_investment_suggestions_done d WHERE d.transaction_id = t.id)
              AND (instr(lower(t.description), lower(r.pattern)) > 0
                   OR instr(lower(COALESCE(t.counterparty, '')), lower(r.pattern)) > 0)
-           GROUP BY t.id
+           -- A transfer matching two rules goes to the first one (bare columns take
+           -- the row of MIN), not to whichever SQLite meets first.
+           GROUP BY t.id HAVING r.id = MIN(r.id)
            ORDER BY t.date DESC, t.id DESC
            LIMIT 50"#,
     )
