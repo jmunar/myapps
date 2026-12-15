@@ -1482,3 +1482,18 @@ async fn a_hostile_bank_date_is_escaped_in_the_redate_label() {
         "the bank's date reached the page raw"
     );
 }
+
+#[tokio::test]
+async fn a_flow_before_the_start_date_is_stored_but_labelled_as_not_counted() {
+    let (app, uid) = app().await;
+    let id = manual(&app.pool, uid, "Funds").await;
+    snap(&app.pool, id, today(), 1000.0, "MANUAL").await;
+    track(&app.pool, id, today() - Duration::days(10)).await;
+    // Stored as typed (moving the start date back makes it count), never silently
+    // dropped: the list says it is not counted.
+    post_flow(&app, id, &iso(today() - Duration::days(20)), "100", "").await;
+    post_flow(&app, id, &iso(today()), "50", "").await;
+    assert_eq!(flows(&app.pool, id).await.len(), 2);
+    let page = app.server.get("/leanfin/invest/data").await.text();
+    assert_eq!(page.matches("not counted").count(), 1, "{page}");
+}

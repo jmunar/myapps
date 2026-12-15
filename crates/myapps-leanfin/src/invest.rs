@@ -278,6 +278,8 @@ struct FlowRow {
     source: String,
     note: Option<String>,
     account: String,
+    /// Dated on or before the account's start: stored, but the engine skips it.
+    ignored: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -372,9 +374,11 @@ async fn build(
     // Money moved: the year's flows, newest first.
     let flows: Vec<FlowRow> = sqlx::query_as(
         r#"SELECT f.id, f.date, f.amount, f.tax, f.source, f.note,
-                  COALESCE(a.account_name, a.bank_name) AS account
+                  COALESCE(a.account_name, a.bank_name) AS account,
+                  f.date <= i.tracked_since AS ignored
            FROM leanfin_investment_flows f
            JOIN leanfin_accounts a ON a.id = f.account_id
+           JOIN leanfin_investments i ON i.account_id = f.account_id
            WHERE a.user_id = ? AND f.date >= ? AND f.date <= ?
            ORDER BY f.date DESC, f.id DESC"#,
     )
@@ -648,11 +652,17 @@ fn money_moved_card(
                     icon = super::icons::TRASH,
                 )
             };
-            let tax = if f.tax > 0.0 {
+            let mut tax = if f.tax > 0.0 {
                 format!(" ({} {})", t.inv_tax_short, money(f.tax))
             } else {
                 String::new()
             };
+            if f.ignored {
+                tax.push_str(&format!(
+                    r#" <span class="text-sm text-secondary">{}</span>"#,
+                    t.inv_flow_ignored
+                ));
+            }
             format!(
                 r#"<li><span class="leanfin-invest-flow-date">{date}</span>
                     <span class="leanfin-invest-flow-acc">{account}{note}</span>
