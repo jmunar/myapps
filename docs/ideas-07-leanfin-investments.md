@@ -15,7 +15,7 @@ rest follows from arithmetic, with no new bank-side labelling:
 ```
 savings            = change in (bank balances + investment balances)
 investment gain    = change in an account's value − money moved into it
-earnings − costs   = savings − investment gain          (what is left)
+earnings − costs   = savings − investment gain + tax withheld   (what is left)
 ```
 
 Goals:
@@ -88,9 +88,11 @@ opens only for them, so an account archived while it still holds 5,000 stays at
 earnings in every later window. Two rules close that:
 
 - **A bank account whose latest value is not 0 is archived through a
-  confirmation** that states the value and says that archiving records a final
-  balance of 0, to be confirmed only if the account really is empty. It has
-  **one date field, default today**, because the money left earlier and a wrong
+  confirmation** that states the value and records a final balance: 0 by
+  default, for an account that really is empty, or the value you type for one
+  that still holds money but is no longer synced (a lapsed consent you will not
+  renew), which archives it frozen at that value and invents no withdrawal. It
+  has **one date field, default today**, because the money left earlier and a wrong
   date moves it between months or years. The date must not be before the
   account's latest snapshot (that snapshot would stay the latest value) or
   after today. The 0 goes through `record_balance_snapshot`, an upsert on
@@ -102,8 +104,8 @@ earnings in every later window. Two rules close that:
   `{date}T23:59:59Z` (the usual one for ITAV, XPCD and ITBD is *now*, which
   would ignore the date); it uses the type of the account's latest snapshot (a
   bank has no single type) and sets any other snapshot already on that date to
-  0 as well; and it sets the account's cached `balance_amount` to 0, which the
-  helper never touches. A value within 0.01 of 0 counts as 0, the tolerance the
+  the same value; and it sets the account's cached `balance_amount` to it,
+  which the helper never touches. A value within 0.01 of 0 counts as 0, the tolerance the
   existing check already uses. A closed bank account cannot be synced to reach
   0 by itself, which is why the confirmation exists.
 - **A tracked investment account whose latest value is not 0 cannot be
@@ -250,15 +252,18 @@ edge (see [the date of an entry](#recording-money-moved-manual-accounts)).
 
 1. **Savings card.** The year's savings as the headline (the change in
    balances over the whole year), with the split under it from the split
-   start: earnings − costs, investment gain, tax on withdrawals. When the split
+   start: earnings − costs, investment gain, tax on withdrawals, each labelled with
+   its span ("investment gain, from 12 Jun"). When the split
    starts inside the year a muted fourth line, "before 12 Jun, unsplit", holds
    the rest, so the figures always add up to the headline. Below, a
    chart of monthly stacked bars (earnings − costs, gain, tax) with a line for
    cumulative savings. Tapping a month lists that month's gain per account
    and the flows behind it, as the Balance chart lists transactions.
 2. **By account.** One row per tracked account: value, invested to date,
-   gain this year, return this year, and gain since tracking began. A
-   `table-cards` table, so it collapses to cards on a phone.
+   gain this year, return this year, and gain since tracking began. Gain and
+   return cover the whole year whatever the split start is, so a card line
+   labelled with a later start can be smaller. A `table-cards` table, so it
+   collapses to cards on a phone.
 3. **Invested vs value.** For one account (a dropdown, "All" by default):
    invested capital as a filled area and the value as a line over it. The gap
    between them is the gain, in either direction. They are deliberately not
@@ -274,7 +279,7 @@ is listed with a "Start tracking" button, because deposits to an untracked
 account read as costs (see the limits below); any other manual account can opt
 in from its own menu. Indexa accounts need no button: the import tracks them.
 Opting in can be undone: **"Stop tracking"** (manual accounts only) deletes the
-account's tracking row and its flows in one transaction, after a confirmation
+account's tracking row (its flows go with it, by the foreign key), after a confirmation
 that says every year since the baseline changes, because its deposits read as
 costs again. It is also the way out for an account opted in by mistake (a car),
 which archiving would refuse while it holds a value. A tracked manual
@@ -288,7 +293,9 @@ The monthly **Update value** form gets two optional fields under the value:
 - **Deposited (+) or withdrawn (−) since the last entry**, saved as a flow
   dated on the same as-of date as the balance. A withdrawal is the amount
   that left the account, before tax.
-- **Tax withheld**, shown only when the amount is negative.
+- **Tax withheld (withdrawals only)**, always shown: hiding it until the amount
+  is negative would need a page script and its attribute test, and the server
+  already refuses a tax on a deposit.
 
 Leave them empty and nothing is recorded, so the monthly routine is the same
 as today plus one number when money moved. The fields parse an empty string as
@@ -425,10 +432,11 @@ CREATE TABLE leanfin_investments (
     tracked_since TEXT    NOT NULL           -- YYYY-MM-DD, the baseline date
 );
 
--- Money crossing the boundary of an investment account, at market value.
+-- Money crossing the boundary of an investment account, at market value. Only a
+-- tracked account can have flows: the key is to its tracking row.
 CREATE TABLE leanfin_investment_flows (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_id INTEGER NOT NULL REFERENCES leanfin_accounts(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES leanfin_investments(account_id) ON DELETE CASCADE,
     date       TEXT    NOT NULL,             -- YYYY-MM-DD
     amount     REAL    NOT NULL CHECK (amount <> 0),  -- + into, − out; gross
     -- Withheld on a withdrawal only, never negative, and never more than what
@@ -464,6 +472,10 @@ nothing held in memory beyond a request.
   (values, flows, bank balances in; per-month gain, return and savings split
   out) so the identity and Modified Dietz are unit-tested without a database.
   A thin async layer loads the series with the existing `get_balance_series`.
+  It returns `Result`, and the page shows an error card instead of figures when
+  any account fails to load: unlike the usual `unwrap_or_else(… Default::default())`
+  it must not default per account, because a missing account is a wrong number,
+  not an empty page.
   Accounts that are not `EUR` or not owned by the user are skipped. Archived
   ones are **not** (see [the identity](#the-identity)).
 - `invest.rs` (routes): the page, a `/invest/data` JSON endpoint behind
@@ -489,9 +501,10 @@ nothing held in memory beyond a request.
   is needed), sets the cached `balance_amount` from the row with the greatest
   date (the last row is the latest valuation, not necessarily today's: a
   weekend ends on Friday), and creates or updates the `leanfin_investments`
-  row. `PortfolioPoint` gains `inflows`, `outflows` and `tax_outflows` with
-  `#[serde(default)]`, so a null or missing field reads as 0 instead of failing
-  the whole parse. A row the database refuses, or an empty `portfolios`, **fails
+  row first, because the flows reference it. `PortfolioPoint` gains `inflows`, `outflows` and `tax_outflows` as
+  `Option<f64>` read with `unwrap_or(0.0)`, as `Returns` does (`#[serde(default)]`
+  covers a missing key but not a `null`), so a missing or null field reads as 0
+  instead of failing the whole parse. A row the database refuses, or an empty `portfolios`, **fails
   that account's import**: the transaction rolls back to the previous state and
   the failure is logged and notified like any other sync failure. It is not
   skipped, because a skipped row would leave a flow out and read as a gain.
@@ -644,7 +657,8 @@ Each phase ships on its own and is useful without the next one.
    Integration tests: the tab renders for a seeded user; another user's account
    and flow ids are refused (404, not a silent empty page); names and notes are
    escaped; amount, date and tax validation (tax on a deposit, tax above the
-   withdrawal, a negative tax); saving the Update value form twice for one date
+   withdrawal, a negative tax, a flow for an untracked account, also from the
+   command bar); saving the Update value form twice for one date
    leaves one flow, a failing flow insert leaves no new snapshot, an empty amount
    and tax (posted as empty strings) save the balance, and on a date that
    already holds a flow they leave it; a rejected tax returns an error and
@@ -653,14 +667,15 @@ Each phase ships on its own and is useful without the next one.
    attributes are rendered; a hand-typed flow on an Indexa account is refused;
    `default_entry_date`; the delete confirmation naming the rewrite for a bank
    or tracked account and not for a car. Archiving: a non-zero bank account
-   closes with a 0 written as an upsert and the cached `balance_amount` at 0,
+   closes with a 0 (or a typed final balance, frozen) written as an upsert and
+   the cached `balance_amount` set to it,
    on an account that has a linked transaction and a same-day snapshot, and on
    an ITAV account the entered date is honoured; a date before the latest
    snapshot, or in the future, is refused; a non-zero tracked account, manual
    or Indexa, is refused with its own message; a value of 0.004 or an untracked
    car archives directly. The Indexa import, fed canned `Performance` values:
    missing snapshots upserted, the row created and *tracked since* set; a
-   missed month end healing in value and flow; a null flow field read as 0; a
+   missed month end healing in value and flow; a missing key and a null flow field both read as 0; a
    refused row, or an empty `portfolios`, leaving the previous state whole; a
    mixed inflow-and-outflow day giving two rows; the cached balance taken from
    the latest-dated row.
