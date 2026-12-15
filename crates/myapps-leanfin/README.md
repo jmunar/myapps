@@ -29,6 +29,11 @@ balance evolution charts, and spending breakdowns.
   told apart by name rather than by IBAN
 - Balance evolution charts over time; clicking a point lists the transactions
   for the period it covers
+- Invest tab: where did this year's savings come from? Savings split into
+  earnings − costs and investment gain (dividends and tax apart), per month,
+  with each investment account's gain against the money put into it. Needs the
+  deposits and withdrawals typed once (one optional number on Update value),
+  imported for Indexa, or suggested from bank transfers by a rule
 - Spending breakdown for one group: a time series plus a per-label bar chart,
   both against a per-period average. Spending is negative and income positive,
   the way they read on a statement

@@ -1,5 +1,22 @@
 # Idea 07: LeanFin — an Invest tab: where did this year's savings come from?
 
+> **Status: phases 0–3 implemented** (FEAT-125). Phase 4 (trades, price feed,
+> cost basis) is deliberately not started: the doc holds it until phase 1 has
+> been read for months and a broker CSV and a price source exist.
+>
+> **Phase 0, measured on a real Indexa account (111 days):** `inflows` and
+> `outflows` are the **day's** amounts, not running totals; `portfolios[]` is
+> **newest-first** (the import takes the greatest date, not the last row) and
+> weekends repeat Friday's row rather than stopping; the latest row's
+> `total_amount` equals `return.total_amount`; a response is about 1 KB per day
+> plus a fixed ~20 KB projection block, so the whole series is fetched. Four
+> `tax_outflows` appeared (0.52, 5.93, 3.79, 1.23) all with `outflows = 0`: tax
+> taken inside the account when a fund is sold, already part of the value, so
+> the import writes no flow for it (the schema ties tax to a withdrawal). No
+> withdrawal, mixed day, traspaso or closed account has been seen, so a
+> withdrawal's tax is recorded as 0 until one is checked by hand and the
+> closed-account archive exception is not built.
+
 ## Summary
 
 Add an **Invest** tab to LeanFin that splits savings into what you *earned

@@ -1220,7 +1220,11 @@ async fn archive_confirm_submit(
             t.acc_archive_date_error,
             &[("date", &html_escape(&snap.date))],
         );
-        return render_archive_confirm(&state, lang, id, &row, &snap, Some(&msg)).into_response();
+        return (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            render_archive_confirm(&state, lang, id, &row, &snap, Some(&msg)),
+        )
+            .into_response();
     };
     if has_unallocated(&state.pool, user_id.0, id).await {
         return Redirect::to(&format!("{base}/leanfin/accounts?archive_error={id}"))
@@ -1261,7 +1265,10 @@ async fn archive_confirm_submit(
     .await;
     if let Err(e) = result {
         tracing::error!("Archiving account {id} failed: {e:#}");
-        return render_archive_confirm(&state, lang, id, &row, &snap, Some(t.inv_err_db))
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            render_archive_confirm(&state, lang, id, &row, &snap, Some(t.inv_err_db)),
+        )
             .into_response();
     }
     tracing::info!(

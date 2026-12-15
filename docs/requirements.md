@@ -71,10 +71,13 @@ visibility into spending patterns.
 - Indexa accounts hold their assets at a depositary (Cecabank) as securities
   accounts, which PSD2 does not cover — Enable Banking cannot see them. Before
   this, they could only be tracked as manual accounts with hand-entered values.
-- A daily cron job records the portfolio valuation as a balance snapshot; the
-  manual sync button triggers the same update.
-- Linking an account backfills its entire valuation history, which reaches back
-  to the account's opening date, so the balance chart is populated immediately.
+- A daily cron job imports the account's whole `/performance` series — daily
+  valuations and the money deposited and withdrawn each day — in one
+  transaction; the manual sync button triggers the same import. Reading the
+  whole series means a missed run heals at the next one.
+- Linking an account runs the same import, so its entire valuation history,
+  back to the account's opening date, populates the balance chart immediately
+  and the account is tracked on the Invest tab from its first valuation.
 - The accounts page gains an "Indexa Capital" section alongside "Bank Accounts"
   and "Manual Accounts". Indexa accounts appear in the balance evolution chart
   and the "All accounts" aggregate like any other account.
@@ -317,6 +320,20 @@ visibility into spending patterns.
   accounts (Indexa accounts sync through their own provider). Users can
   bulk-import historical balance data from CSV files (two-column format:
   date + value) with all-or-nothing validation and idempotent upserts.
+- **Invest tab** — a LeanFin tab that answers "where did this year's savings
+  come from?" for one calendar year in month buckets: savings (the change in
+  bank and tracked-investment balances) split into earnings − costs, investment
+  gain, dividends (where recorded) and tax withheld on withdrawals, with a
+  per-account table (value, invested, gain, Modified Dietz return, gain since
+  tracking began) and an invested-vs-value chart. It needs one input LeanFin
+  cannot see otherwise, the money moved between the bank and each investment
+  account, typed as an optional number on the Update value form or on the Money
+  moved card (Indexa's is imported). The split starts where nothing is hidden,
+  the year ends at the slowest account's last entry, and gains are shown
+  pre-tax and unrealised. Bank transfers matching a user rule are suggested as
+  deposits and written only on confirm. Archiving a bank account that still
+  holds money records a final balance, and a tracked investment account with a
+  value cannot be archived, so closed years never change.
 - **Spending breakdown** — a dedicated Breakdown page (formerly Expenses;
   `/leanfin/expenses` still redirects) where the user picks exactly one label
   group. It shows a Chart.js time series of that group's total per interval
