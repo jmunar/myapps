@@ -1231,3 +1231,113 @@ nav a.brand:hover {
         text-overflow: clip;
     }
 }
+
+/* ── Invest tab ─────────────────────────────────────────────
+   `button[type="submit"]` in core.css paints every submit button with the accent
+   fill, and its :hover outranks a lone class, so the quiet buttons below add
+   the attribute to win both states. */
+.leanfin-invest-year {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1rem;
+    margin-bottom: 1rem;
+    font-size: 1.1rem;
+}
+
+.leanfin-invest-year-off {
+    opacity: 0.35;
+    pointer-events: none;
+}
+
+.leanfin-invest-headline {
+    font-size: 2rem;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.leanfin-invest-pos { color: var(--positive); }
+.leanfin-invest-neg { color: var(--negative); }
+
+.leanfin-invest-lines,
+.leanfin-invest-flows,
+.leanfin-invest-edges {
+    list-style: none;
+    margin: 0.5rem 0;
+    padding: 0;
+}
+
+.leanfin-invest-lines li,
+.leanfin-invest-flows li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.25rem 0.75rem;
+    padding: 0.35rem 0;
+    border-bottom: 1px solid var(--border-light);
+}
+
+.leanfin-invest-lines li.leanfin-invest-muted {
+    color: var(--text-secondary);
+}
+
+.leanfin-invest-num { text-align: right; }
+
+.leanfin-invest-lbl { display: none; }
+
+.leanfin-invest-flow-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.75rem;
+}
+
+.leanfin-invest-flow-form select,
+.leanfin-invest-flow-form input[type="text"] {
+    min-width: 0;
+    flex: 1 1 8rem;
+}
+
+.leanfin-invest-flow-form input[type="number"],
+.leanfin-invest-flow-form input[type="date"] {
+    flex: 1 1 7rem;
+    min-width: 0;
+}
+
+.leanfin-invest-flow-date { color: var(--text-secondary); min-width: 6rem; }
+.leanfin-invest-flow-acc { flex: 1; }
+
+.leanfin-invest-month h3 { margin: 0 0 0.5rem; font-size: 1rem; }
+.leanfin-invest-month ul { margin: 0; padding-left: 1.25rem; }
+
+.leanfin-invest-quiet[type="submit"] {
+    background: var(--bg-input);
+    color: var(--text);
+    border: 1px solid var(--border);
+}
+
+.leanfin-invest-quiet[type="submit"]:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+}
+
+@media (max-width: 640px) {
+    /* The `.table-cards` utility collapses the table; only the placement of
+       cells inside each card is Invest's business. */
+    .leanfin-invest-name {
+        grid-column: 1 / -1;
+        font-weight: 600;
+    }
+
+    .leanfin-invest-num {
+        grid-column: 1 / -1;
+        display: flex;
+        justify-content: space-between;
+    }
+
+    .leanfin-invest-lbl {
+        display: inline;
+        color: var(--text-secondary);
+    }
+}

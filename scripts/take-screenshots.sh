@@ -10,6 +10,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Keep in step with PLAYWRIGHT_VERSION in .openshell/agent.Dockerfile.
+PLAYWRIGHT_VERSION=1.66.0
 DEMO_USER="${SCREENSHOT_USER:-demo}"
 DEMO_PASS="${SCREENSHOT_PASS:-demo}"
 DB_FILE="data/screenshots.db"
@@ -69,7 +71,7 @@ done
 # ── 4. Install Playwright (if needed) & take screenshots ──
 echo ":: Installing Playwright dependencies..."
 if [[ ! -d node_modules ]]; then
-  npm install --save-dev @playwright/test 2>&1
+  npm install --save-dev "@playwright/test@${PLAYWRIGHT_VERSION}" 2>&1
 fi
 npx playwright install chromium 2>&1
 

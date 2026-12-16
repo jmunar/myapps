@@ -56,6 +56,9 @@ pub fn routes() -> Router<AppState> {
 struct ListAccountsParams {
     show_archived: Option<String>,
     archive_error: Option<i64>,
+    /// `invest` when the refusal is a tracked investment account holding a value.
+    #[serde(default)]
+    why: Option<String>,
 }
 
 async fn list_accounts(
@@ -71,7 +74,11 @@ async fn list_accounts(
     let error_banner = if params.archive_error.is_some() {
         format!(
             r#"<div class="alert alert-error">{}</div>"#,
-            t.acc_archive_error
+            if params.why.as_deref() == Some("invest") {
+                t.acc_archive_invest_error
+            } else {
+                t.acc_archive_error
+            }
         )
     } else {
         String::new()
@@ -87,6 +94,19 @@ async fn list_accounts(
         tracing::error!("DB query failed: {e:#}");
         Default::default()
     });
+
+    let tracked_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT i.account_id FROM leanfin_investments i JOIN leanfin_accounts a ON a.id = i.account_id WHERE a.user_id = ?",
+    )
+    .bind(user_id.0)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("DB query failed: {e:#}");
+        Default::default()
+    });
+
+    let tracked: std::collections::HashSet<i64> = tracked_ids.into_iter().collect();
 
     let today = chrono::Utc::now().naive_utc();
     let warn_threshold = today + chrono::Duration::days(14);
@@ -140,7 +160,7 @@ async fn list_accounts(
                 unarchive_icon = super::icons::UNARCHIVE,
                 delete = t.acc_delete,
                 delete_icon = super::icons::TRASH,
-                delete_confirm_bank = t.acc_delete_confirm_bank,
+                delete_confirm_bank = t.acc_delete_confirm_history,
             ));
         } else {
             let is_expired = session_expires_at < today;
@@ -199,7 +219,7 @@ async fn list_accounts(
                 archive_icon = super::icons::ARCHIVE,
                 delete = t.acc_delete,
                 delete_icon = super::icons::TRASH,
-                delete_confirm_bank = t.acc_delete_confirm_bank,
+                delete_confirm_bank = t.acc_delete_confirm_history,
             ));
         }
     }
@@ -248,7 +268,11 @@ async fn list_accounts(
                 unarchive_icon = super::icons::UNARCHIVE,
                 delete = t.acc_delete,
                 delete_icon = super::icons::TRASH,
-                delete_confirm_manual = t.acc_delete_confirm_manual,
+                delete_confirm_manual = if tracked.contains(&a.id) {
+                    t.acc_delete_confirm_history
+                } else {
+                    t.acc_delete_confirm_manual
+                },
             ));
         } else {
             let color_val = a.color.as_deref().unwrap_or("#6B6B6B");
@@ -267,6 +291,7 @@ async fn list_accounts(
                         <a href="{base}/leanfin/accounts/manual/{id}/value" class="leanfin-btn-icon">{update_value}</a>
                         <a href="{base}/leanfin/accounts/manual/{id}/import-csv" class="leanfin-btn-icon">{import_csv}</a>
                         <a href="{base}/leanfin/accounts/manual/{id}/edit" class="leanfin-btn-icon">{edit}</a>
+                        <a href="{base}/leanfin/accounts/{id}/track" class="leanfin-btn-icon">{track}</a>
                         <form method="POST" action="{base}/leanfin/accounts/{id}/archive" style="display:inline">
                             <button type="submit" class="leanfin-btn-icon" aria-label="{archive}" title="{archive}">{archive_icon}</button>
                         </form>
@@ -280,11 +305,20 @@ async fn list_accounts(
                 update_value = t.acc_update_value,
                 import_csv = t.acc_import_csv,
                 edit = t.acc_edit,
+                track = if tracked.contains(&a.id) {
+                    t.inv_track_change
+                } else {
+                    t.inv_start_tracking
+                },
                 archive = t.acc_archive,
                 archive_icon = super::icons::ARCHIVE,
                 delete = t.acc_delete,
                 delete_icon = super::icons::TRASH,
-                delete_confirm_manual = t.acc_delete_confirm_manual,
+                delete_confirm_manual = if tracked.contains(&a.id) {
+                    t.acc_delete_confirm_history
+                } else {
+                    t.acc_delete_confirm_manual
+                },
             ));
         }
     }
@@ -366,7 +400,7 @@ async fn list_accounts(
             category = t.acc_cat_investment,
             delete = t.acc_delete,
             delete_icon = super::icons::TRASH,
-            delete_confirm = t.acc_delete_confirm_manual,
+            delete_confirm = t.acc_delete_confirm_history,
         ));
     }
 
@@ -921,34 +955,84 @@ async fn manual_edit_submit(
 
 // ── Manual account: update value ─────────────────────────────────
 
-async fn manual_value_form(
-    state: axum::extract::State<AppState>,
-    Extension(user_id): Extension<UserId>,
-    Extension(lang): Extension<Lang>,
-    Path(account_id): Path<i64>,
-) -> impl IntoResponse {
-    let base = &state.config.base_path;
-    let t = super::i18n::t(lang);
-
-    let account: Option<ManualValueRow> = sqlx::query_as(
+/// The manual account the Update value form is for: the user's own and not
+/// archived.
+async fn open_manual_account(
+    pool: &sqlx::SqlitePool,
+    user_id: i64,
+    account_id: i64,
+) -> Option<ManualValueRow> {
+    sqlx::query_as(
         "SELECT id, account_name, balance_amount, balance_currency FROM leanfin_accounts WHERE id = ? AND user_id = ? AND account_type = 'manual' AND archived = 0",
     )
     .bind(account_id)
-    .bind(user_id.0)
-    .fetch_optional(&state.pool)
+    .bind(user_id)
+    .fetch_optional(pool)
     .await
-    .unwrap_or(None);
+    .unwrap_or(None)
+}
 
-    let Some(account) = account else {
-        return Redirect::to(&format!("{base}/leanfin/accounts")).into_response();
-    };
+async fn is_tracked(pool: &sqlx::SqlitePool, account_id: i64) -> bool {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM leanfin_investments WHERE account_id = ?)")
+        .bind(account_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false)
+}
 
+/// Render the Update value form. The date input's value is computed here (not
+/// by a page script reading the UTC day), because the default depends on the
+/// local calendar: see `default_entry_date`.
+#[allow(clippy::too_many_arguments)]
+fn render_value_form(
+    state: &AppState,
+    lang: Lang,
+    account: &ManualValueRow,
+    tracked: bool,
+    error: Option<&str>,
+    prefill: Option<&ManualValueForm>,
+    status: axum::http::StatusCode,
+) -> axum::response::Response {
+    let base = &state.config.base_path;
+    let t = super::i18n::t(lang);
     let name = html_escape(account.account_name.as_deref().unwrap_or("Account"));
-    let current = account
-        .balance_amount
-        .map(|v| format!("{v:.2}"))
+    let current = prefill.map(|f| f.value.to_string()).unwrap_or_else(|| {
+        account
+            .balance_amount
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default()
+    });
+    let default_date =
+        super::services::invest::default_entry_date(chrono::Local::now().date_naive())
+            .format("%Y-%m-%d")
+            .to_string();
+    let date = html_escape(prefill.map_or(default_date.as_str(), |f| f.date.as_str()));
+    let field = |f: fn(&ManualValueForm) -> &str| html_escape(prefill.map_or("", f));
+    let currency = html_escape(account.balance_currency.as_deref().unwrap_or("EUR"));
+    let err = error
+        .map(|e| format!(r#"<div class="alert alert-error">{e}</div>"#))
         .unwrap_or_default();
-    let currency = account.balance_currency.as_deref().unwrap_or("EUR");
+    // Money moved and dividends only make sense on a tracked account.
+    let invest_fields = if tracked {
+        format!(
+            r#"<label for="deposit">{moved}</label>
+                    <input type="number" id="deposit" name="deposit" step="0.01" value="{deposit}">
+                    <p class="text-sm text-secondary">{moved_hint}</p>
+                    <label for="tax">{tax}</label>
+                    <input type="number" id="tax" name="tax" step="0.01" min="0" value="{tax_v}">
+                    <label for="dividends">{dividends}</label>
+                    <input type="number" id="dividends" name="dividends" step="0.01" min="0" value="{div_v}">"#,
+            moved = t.inv_form_moved,
+            moved_hint = t.inv_form_moved_hint,
+            tax = t.inv_form_tax,
+            dividends = t.inv_form_dividends,
+            deposit = field(|f| &f.deposit),
+            tax_v = field(|f| &f.tax),
+            div_v = field(|f| &f.dividends),
+        )
+    } else {
+        String::new()
+    };
 
     let body = format!(
         r#"<div class="page-header">
@@ -957,19 +1041,20 @@ async fn manual_value_form(
         </div>
         <div class="card" style="max-width: 28rem;">
             <div class="card-body">
+                {err}
                 <form method="POST" action="{base}/leanfin/accounts/manual/{id}/value">
                     <label for="value">{value_new} ({currency})</label>
                     <input type="number" id="value" name="value" required step="0.01" value="{current}">
                     <label for="date">{date_label}</label>
-                    <input type="date" id="date" name="date" required>
+                    <input type="date" id="date" name="date" required value="{date}">
+                    {invest_fields}
                     <div style="display:flex; gap:0.75rem; margin-top:1rem;">
                         <a href="{base}/leanfin/accounts" class="btn btn-secondary">{cancel}</a>
                         <button type="submit" style="flex:1">{record}</button>
                     </div>
                 </form>
             </div>
-        </div>
-        <script>document.getElementById('date').valueAsDate = new Date();</script>"#,
+        </div>"#,
         id = account.id,
         title = t.acc_value_title,
         value_new = t.acc_value_new,
@@ -977,14 +1062,39 @@ async fn manual_value_form(
         cancel = t.acc_manual_cancel,
         record = t.acc_value_record,
     );
-    Html(render_page(
-        &format!("LeanFin — {}", t.acc_value_title),
-        &leanfin_nav(base, "accounts", lang),
-        &body,
-        &state.config,
+    (
+        status,
+        Html(render_page(
+            &format!("LeanFin — {}", t.acc_value_title),
+            &leanfin_nav(base, "accounts", lang),
+            &body,
+            &state.config,
+            lang,
+        )),
+    )
+        .into_response()
+}
+
+async fn manual_value_form(
+    state: axum::extract::State<AppState>,
+    Extension(user_id): Extension<UserId>,
+    Extension(lang): Extension<Lang>,
+    Path(account_id): Path<i64>,
+) -> impl IntoResponse {
+    let base = &state.config.base_path;
+    let Some(account) = open_manual_account(&state.pool, user_id.0, account_id).await else {
+        return Redirect::to(&format!("{base}/leanfin/accounts")).into_response();
+    };
+    let tracked = is_tracked(&state.pool, account_id).await;
+    render_value_form(
+        &state,
         lang,
-    ))
-    .into_response()
+        &account,
+        tracked,
+        None,
+        None,
+        axum::http::StatusCode::OK,
+    )
 }
 
 #[derive(sqlx::FromRow)]
@@ -995,43 +1105,121 @@ struct ManualValueRow {
     balance_currency: Option<String>,
 }
 
+/// The three optional fields post `""` when left empty, which a plain
+/// `Option<f64>` would reject, so they stay strings and are parsed by hand.
 #[derive(Deserialize)]
 struct ManualValueForm {
     value: f64,
     date: String,
+    #[serde(default)]
+    deposit: String,
+    #[serde(default)]
+    tax: String,
+    #[serde(default)]
+    dividends: String,
+}
+
+/// An optional amount: empty is none, 0 counts as empty (the schema refuses a
+/// flow of 0), anything that is not a number is an error.
+fn optional_amount(s: &str) -> Result<Option<f64>, ()> {
+    Ok(crate::invest::parse_opt_f64(s)?.filter(|v| v.abs() >= 0.005))
 }
 
 async fn manual_value_submit(
     state: axum::extract::State<AppState>,
     Extension(user_id): Extension<UserId>,
+    Extension(lang): Extension<Lang>,
     Path(account_id): Path<i64>,
     Form(form): Form<ManualValueForm>,
 ) -> impl IntoResponse {
+    use super::ops::{InvestError, NewFlow};
     let base = &state.config.base_path;
+    let t = super::i18n::t(lang);
 
     // Verify ownership and account_type
-    let owns: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM leanfin_accounts WHERE id = ? AND user_id = ? AND account_type = 'manual' AND archived = 0)",
-    )
-    .bind(account_id)
-    .bind(user_id.0)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(false);
-
-    if !owns {
+    let Some(account) = open_manual_account(&state.pool, user_id.0, account_id).await else {
         return Redirect::to(&format!("{base}/leanfin/accounts")).into_response();
-    }
+    };
 
     // Normalise through NaiveDate: the string becomes a snapshot date that is
     // compared lexically, so anything but YYYY-MM-DD would sort wrongly.
     let Ok(date) = chrono::NaiveDate::parse_from_str(&form.date, "%Y-%m-%d") else {
         return (axum::http::StatusCode::BAD_REQUEST, "Invalid date").into_response();
     };
-    let date = date.format("%Y-%m-%d").to_string();
+    let day = date.format("%Y-%m-%d").to_string();
+    let tracked = is_tracked(&state.pool, account_id).await;
+    let reject = |msg: &str| {
+        render_value_form(
+            &state,
+            lang,
+            &account,
+            tracked,
+            Some(msg),
+            Some(&form),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        )
+    };
 
-    if let Err(e) = record_manual_value(&state.pool, account_id, &date, form.value).await {
-        tracing::error!("Recording manual value failed: {e:#}");
+    let (Ok(deposit), Ok(tax), Ok(dividends)) = (
+        optional_amount(&form.deposit),
+        optional_amount(&form.tax),
+        optional_amount(&form.dividends),
+    ) else {
+        return reject(t.inv_err_invalid);
+    };
+    if (deposit.is_some() || dividends.is_some() || tax.is_some()) && !tracked {
+        return reject(t.inv_err_not_tracked);
+    }
+    if tax.is_some() && deposit.is_none() || dividends.is_some_and(|d| d < 0.0) {
+        return reject(t.inv_err_invalid);
+    }
+
+    // Snapshot, flow and dividend in one transaction: both or neither, so a
+    // rejected flow cannot leave the month's balance half-saved.
+    let result: Result<(), InvestError> = async {
+        let mut tx = state.pool.begin().await?;
+        record_manual_value(&mut tx, account_id, &day, form.value).await?;
+        if let Some(amount) = deposit {
+            let flow = NewFlow {
+                account_id,
+                date,
+                amount,
+                tax: tax.unwrap_or(0.0),
+                source: "form",
+                note: None,
+            };
+            super::ops::record_investment_flow(&mut tx, user_id.0, &flow).await?;
+        }
+        if dividends.is_none() && !form.dividends.trim().is_empty() {
+            // An explicit 0 removes the date's dividends (there is no card to
+            // delete them from); an empty field leaves them alone.
+            sqlx::query("DELETE FROM leanfin_investment_dividends WHERE account_id = ? AND date = ?")
+                .bind(account_id)
+                .bind(&day)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(amount) = dividends {
+            sqlx::query(
+                "INSERT INTO leanfin_investment_dividends (account_id, date, amount) VALUES (?, ?, ?) \
+                 ON CONFLICT(account_id, date) DO UPDATE SET amount = excluded.amount",
+            )
+            .bind(account_id)
+            .bind(&day)
+            .bind(amount)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = result {
+        if let InvestError::Db(db) = &e {
+            tracing::error!("Recording manual value failed: {db:#}");
+        }
+        return reject(super::invest::error_text(lang, &e));
     }
 
     tracing::info!(
@@ -1046,18 +1234,17 @@ async fn manual_value_submit(
 /// only when no later snapshot exists — a back-dated entry is history, not
 /// the account's value today.
 async fn record_manual_value(
-    pool: &sqlx::SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     account_id: i64,
     date: &str,
     value: f64,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
     sqlx::query(
         "DELETE FROM leanfin_balance_snapshots WHERE account_id = ? AND balance_type = 'MANUAL' AND date = ?",
     )
     .bind(account_id)
     .bind(date)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
         r#"INSERT INTO leanfin_balance_snapshots (account_id, timestamp, date, balance, balance_type)
@@ -1067,23 +1254,23 @@ async fn record_manual_value(
     .bind(format!("{date}T23:59:59Z"))
     .bind(date)
     .bind(value)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     let has_newer: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM leanfin_balance_snapshots WHERE account_id = ? AND date > ?)",
     )
     .bind(account_id)
     .bind(date)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     if !has_newer {
         sqlx::query("UPDATE leanfin_accounts SET balance_amount = ? WHERE id = ?")
             .bind(value)
             .bind(account_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
 // ── Manual account: import CSV ───────────────────────────────────
@@ -1254,6 +1441,7 @@ async fn import_csv_submit(
         }
         Ok(result) => {
             // Success
+            let tracked = is_tracked(&state.pool, account_id).await;
             let balance_info = match result.latest_balance {
                 Some((date, val)) => format!("Latest value: {val:.2} as of {date}"),
                 None => String::new(),
@@ -1270,6 +1458,7 @@ async fn import_csv_submit(
                             <strong>{count} row(s) imported.</strong>
                             <p style="margin:0.25rem 0 0;">{balance_info}</p>
                         </div>
+                        {no_money_note}
                         <div style="margin-top:1rem;">
                             <a href="{base}/leanfin/accounts" class="btn btn-secondary">{back}</a>
                         </div>
@@ -1278,6 +1467,14 @@ async fn import_csv_submit(
                 count = result.imported,
                 import_complete = t.acc_csv_import_complete,
                 back = t.acc_csv_back,
+                no_money_note = if tracked {
+                    format!(
+                        r#"<p class="text-sm">{} <a href="{base}/leanfin/invest">{}</a></p>"#,
+                        t.acc_csv_no_money, t.inv_money_moved
+                    )
+                } else {
+                    String::new()
+                },
             );
 
             tracing::info!(
@@ -1528,32 +1725,31 @@ async fn archive_account(
     let base = &state.config.base_path;
 
     // Check for unallocated transactions (bank accounts only — manual accounts have no transactions)
-    let has_unallocated: bool = sqlx::query_scalar(
-        r#"SELECT EXISTS(
-            SELECT 1 FROM leanfin_transactions t
-            JOIN leanfin_accounts a ON t.account_id = a.id
-            WHERE a.id = ? AND a.user_id = ?
-              AND t.id NOT IN (
-                SELECT al.transaction_id FROM leanfin_allocations al
-                GROUP BY al.transaction_id
-                HAVING ABS(SUM(al.amount) - ABS(
-                    (SELECT t2.amount FROM leanfin_transactions t2 WHERE t2.id = al.transaction_id)
-                )) < 0.01
-              )
-        )"#,
-    )
-    .bind(account_id)
-    .bind(user_id.0)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(false);
-
-    if has_unallocated {
+    if super::invest::has_unallocated(&state.pool, user_id.0, account_id).await {
         // Redirect back with an error — the UI will show an alert
         return Redirect::to(&format!(
             "{base}/leanfin/accounts?archive_error={account_id}"
         ))
         .into_response();
+    }
+
+    // Archiving only hides an account, so a value frozen in it would read as
+    // earnings in every later window. A tracked investment account must reach 0
+    // first; a bank account records a final balance through a confirmation.
+    match super::invest::archive_path(&state.pool, user_id.0, account_id).await {
+        super::invest::ArchivePath::InvestRefused => {
+            return Redirect::to(&format!(
+                "{base}/leanfin/accounts?archive_error={account_id}&why=invest"
+            ))
+            .into_response();
+        }
+        super::invest::ArchivePath::BankNeedsConfirm => {
+            return Redirect::to(&format!(
+                "{base}/leanfin/accounts/{account_id}/archive-confirm"
+            ))
+            .into_response();
+        }
+        super::invest::ArchivePath::Direct => {}
     }
 
     let _ = sqlx::query("UPDATE leanfin_accounts SET archived = 1 WHERE id = ? AND user_id = ?")

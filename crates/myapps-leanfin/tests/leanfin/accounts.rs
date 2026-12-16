@@ -64,6 +64,22 @@ async fn archive_bank_account_hides_from_list() {
         .expect_failure()
         .await;
     assert_eq!(response.status_code(), 303);
+    // A bank account that still holds money is archived through a confirmation
+    // that records its final balance (see invest.rs for the full rules).
+    let location = response
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(location.ends_with(&format!("/accounts/{account_id}/archive-confirm")));
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    app.server
+        .post(&format!("/leanfin/accounts/{account_id}/archive-confirm"))
+        .form(&serde_json::json!({"final_balance": "0", "date": today}))
+        .expect_failure()
+        .await
+        .assert_status(axum::http::StatusCode::SEE_OTHER);
 
     // Default list should NOT show archived account
     let list = app.server.get("/leanfin/accounts").await;

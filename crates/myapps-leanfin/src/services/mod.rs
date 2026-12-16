@@ -3,6 +3,7 @@ pub mod csv_import;
 pub mod enable_banking;
 pub mod expenses;
 pub mod indexa;
+pub mod invest;
 pub mod labeling;
 pub mod seed;
 pub mod sync;

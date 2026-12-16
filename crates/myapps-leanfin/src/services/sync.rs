@@ -323,43 +323,21 @@ async fn sync_account(
 
 // ── Indexa Capital ────────────────────────────────────────────────
 
-/// Sync one Indexa-backed account: fetch the current portfolio valuation,
-/// update the cached balance and record a daily snapshot.
+/// Sync one Indexa-backed account: read the whole `/performance` series and
+/// import it (snapshots, flows, cached balance, tracking) in one transaction,
+/// so a run that was missed heals at the next one.
 ///
-/// Only `/portfolio` is called. It is the sole Indexa endpoint that carries
-/// both the valuation and no personal data, so the routine sync never touches
-/// the PII-bearing `/users/me` or `/accounts/{n}`.
+/// Only `/performance` is called. Unlike `/users/me` and `/accounts/{n}` it
+/// carries no personal data, so the routine sync never touches those.
 async fn sync_indexa_account(pool: &SqlitePool, token: &str, account: &Account) -> Result<()> {
-    let portfolio =
-        indexa::get_portfolio(pool, token, &account.account_uid, Some(account.id)).await?;
-
-    sqlx::query(
-        "UPDATE leanfin_accounts SET balance_amount = ?, balance_currency = 'EUR' WHERE id = ?",
-    )
-    .bind(portfolio.total_amount)
-    .bind(account.id)
-    .execute(pool)
-    .await?;
-
-    let timestamp = super::balance::timestamp_for_balance_type("INDEXA", Some(&portfolio.date));
-    super::balance::record_balance_snapshot(
-        pool,
-        account.id,
-        portfolio.total_amount,
-        "INDEXA",
-        &timestamp,
-    )
-    .await?;
-
-    Ok(())
+    let performance =
+        indexa::get_performance(pool, token, &account.account_uid, Some(account.id)).await?;
+    indexa::import_performance(pool, account.id, &performance).await
 }
 
-/// Backfill an Indexa account's full valuation history into
-/// `leanfin_balance_snapshots`, so the balance-evolution chart shows the
-/// account from its opening date rather than from the day it was linked.
-///
-/// Unlike PSD2 (90 days at best), Indexa returns the whole series, so this only
-/// needs to run once at link time. Returns the number of snapshots written.
+/// Import an Indexa account's full history, at link time. Returns the number of
+/// valuations read. The daily sync does the same, so a failure here is repaired
+/// by the next run.
 pub async fn backfill_indexa_history(
     pool: &SqlitePool,
     token: &str,
@@ -367,28 +345,8 @@ pub async fn backfill_indexa_history(
 ) -> Result<u64> {
     let performance =
         indexa::get_performance(pool, token, &account.account_uid, Some(account.id)).await?;
-
-    let mut written = 0u64;
-    for point in &performance.portfolios {
-        let timestamp = super::balance::timestamp_for_balance_type("INDEXA", Some(&point.date));
-        match super::balance::record_balance_snapshot(
-            pool,
-            account.id,
-            point.total_amount,
-            "INDEXA",
-            &timestamp,
-        )
-        .await
-        {
-            Ok(_) => written += 1,
-            Err(e) => tracing::warn!(
-                "Indexa backfill: failed to record snapshot for {}: {e:#}",
-                point.date
-            ),
-        }
-    }
-
-    Ok(written)
+    indexa::import_performance(pool, account.id, &performance).await?;
+    Ok(performance.portfolios.len() as u64)
 }
 
 /// Sync every Indexa account belonging to `user_id`, folding outcomes into `result`.

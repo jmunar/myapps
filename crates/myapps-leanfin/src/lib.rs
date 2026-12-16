@@ -5,6 +5,7 @@ pub mod colors;
 mod dashboard;
 pub mod i18n;
 mod icons;
+mod invest;
 mod labels;
 pub mod models;
 pub mod ops;
@@ -29,6 +30,7 @@ pub fn router() -> Router<AppState> {
         .merge(sync_handler::routes())
         .merge(balance_evolution::routes())
         .merge(breakdown::routes())
+        .merge(invest::routes())
         .merge(settings::routes())
 }
 

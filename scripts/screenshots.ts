@@ -83,6 +83,11 @@ test.describe("README screenshots", () => {
     await page.goto(`${BASE_URL}/leanfin/labels`);
     await snap(page, "leanfin-labels");
 
+    await page.goto(`${BASE_URL}/leanfin/invest`);
+    // Wait for the charts to render.
+    await page.waitForTimeout(1500);
+    await snap(page, "leanfin-invest");
+
     // ── MindFlow ──
     await page.goto(`${BASE_URL}/mindflow`);
     // Wait for D3 mind map to render.

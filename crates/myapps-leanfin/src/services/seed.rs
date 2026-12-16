@@ -398,6 +398,32 @@ pub async fn run(
         .collect();
     seed_manual_balances(pool, acct3, &manual_ref).await?;
 
+    // Track it for the Invest tab: starts at the first value, with two deposits
+    // (so part of the growth is money put in) and a dividend.
+    sqlx::query("INSERT INTO leanfin_investments (account_id, tracked_since) VALUES (?, ?)")
+        .bind(acct3)
+        .bind(days_ago(65))
+        .execute(pool)
+        .await?;
+    for (date, amount) in [(days_ago(50), 300.0), (days_ago(25), 500.0)] {
+        sqlx::query(
+            "INSERT INTO leanfin_investment_flows (account_id, date, amount, tax, source, note) \
+             VALUES (?, ?, ?, 0, 'manual', 'monthly contribution')",
+        )
+        .bind(acct3)
+        .bind(date)
+        .bind(amount)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO leanfin_investment_dividends (account_id, date, amount) VALUES (?, ?, 45)",
+    )
+    .bind(acct3)
+    .bind(days_ago(12))
+    .execute(pool)
+    .await?;
+
     tracing::info!("Seeded {count} transactions, {alloc_count} allocations, daily balances");
     Ok(())
 }

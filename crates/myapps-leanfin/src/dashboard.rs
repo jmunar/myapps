@@ -23,6 +23,7 @@ pub fn leanfin_nav(base: &str, active: &str, lang: Lang) -> Vec<NavItem> {
             ("", t.transactions, "transactions"),
             ("/accounts", t.accounts, "accounts"),
             ("/balance-evolution", t.balance, "balance"),
+            ("/invest", t.invest, "invest"),
             ("/breakdown", t.expenses, "breakdown"),
             ("/labels", t.labels, "labels"),
             ("/settings", t.settings, "settings"),

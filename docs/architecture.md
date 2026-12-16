@@ -154,7 +154,10 @@ After login, the top-level router serves:
   - `/leanfin/accounts` — Account management (bank + Indexa + manual)
   - `POST /leanfin/accounts/{id}/reauth` — Re-authorize expired bank session
   - `POST /leanfin/accounts/{id}/delete` — Delete account and its data
-  - `POST /leanfin/accounts/{id}/archive` — Archive account (blocked if unallocated transactions)
+  - `POST /leanfin/accounts/{id}/archive` — Archive account (blocked if unallocated transactions; a tracked investment account holding a value is refused, a bank account holding a value redirects to the confirmation)
+  - `/leanfin/accounts/{id}/archive-confirm` — Archive a bank account that still holds money: records a final balance on a chosen date (GET form, POST submit)
+  - `/leanfin/accounts/{id}/track` — Start tracking a manual account as an investment, or change its start date (GET form, POST submit; asks whether it was funded after the date when there is no earlier entry)
+  - `POST /leanfin/accounts/{id}/untrack` — Stop tracking (deletes its tracking row and money moved)
   - `POST /leanfin/accounts/{id}/unarchive` — Unarchive account
   - `/leanfin/accounts/{id}/name` — Rename an account in place (GET swaps in the editor, POST saves and swaps back; HTMX)
   - `/leanfin/accounts/indexa/link` — Link Indexa Capital accounts (GET selection form, POST submit)
@@ -165,6 +168,11 @@ After login, the top-level router serves:
   - `POST /leanfin/sync` — Trigger transaction sync for the user (HTMX partial)
   - `/leanfin/balance-evolution?account_id=` — Balance evolution page (Chart.js line chart; `account_id` preselects one account)
   - `/leanfin/balance-evolution/data?account_id=&window=10w&current=1` — Balance chart data (HTMX)
+  - `/leanfin/invest?year=` — Invest tab: savings split into earnings − costs and investment gain, one calendar year in month buckets
+  - `/leanfin/invest/data?year=` — The tab's cards and chart payload (HTMX)
+  - `POST /leanfin/invest/flows`, `POST /leanfin/invest/flows/{id}/delete` — Money moved in and out of a tracked account (Indexa's are imported and read-only)
+  - `POST /leanfin/invest/rules`, `POST /leanfin/invest/rules/{id}/delete` — Deposit rules (a bank transfer matching a text is suggested as a deposit)
+  - `POST /leanfin/invest/suggestions/{txn_id}/confirm`, `.../dismiss` — Write a suggested deposit (or re-date the existing one), or hide it
   - `/leanfin/breakdown` — Breakdown page (single-group selector + time series + per-label bar chart + transaction list)
   - `/leanfin/breakdown/chart?group_id=1&window=10w&current=1` — Breakdown chart payload (HTMX; one JSON payload drives both charts)
   - `/leanfin/expenses` — Permanent redirect to `/leanfin/breakdown` (the tab's former name)
@@ -614,8 +622,7 @@ re-authorization prompts.
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /users/me` | List linkable accounts (link flow only) |
-| `GET /accounts/{n}/portfolio` | Current valuation — the only call the routine sync makes |
-| `GET /accounts/{n}/performance` | Daily valuation history, for the one-off backfill at link time |
+| `GET /accounts/{n}/performance` | The whole daily valuation history with the money moved each day — the only data call, at link time and in the daily sync |
 
 ### Personal Data
 
@@ -628,8 +635,12 @@ excludes personal data. Consequently:
 - Response structs deserialize only the fields LeanFin needs; serde discards the
   rest.
 
-`/portfolio` and `/performance` carry no personal data and are payload-logged as
-usual, under `provider = 'indexa'`.
+`/performance` carries no personal data. It is payload-logged under
+`provider = 'indexa'` only when the call or the parse fails: a daily success
+would keep a whole valuation history per account per day in
+`leanfin_api_payloads`. The import's own failures (a refused row, an empty
+`portfolios`) happen after the text is gone, so its error names the day and the
+row's values.
 
 ### Account Linking Flow
 
@@ -641,8 +652,9 @@ usual, under `provider = 'indexa'`.
 4. `POST /leanfin/accounts/indexa/link` re-fetches the account list and accepts
    only numbers the token actually owns, then inserts rows with
    `account_type = 'indexa'` and `account_uid = <account_number>`.
-5. The full valuation history is backfilled from `performance.portfolios[]`,
-   which reaches back to account opening. PSD2 offers 90 days at best.
+5. The full history is imported from `performance.portfolios[]`, which reaches
+   back to account opening. PSD2 offers 90 days at best. This is the same
+   import the daily sync runs (see below), so a failure here heals at the next run.
 
 ### Sync Job Flow (cron)
 
@@ -658,11 +670,25 @@ myapps cron
       ├─ Decrypt the user's Indexa token (skip user if absent)
       │
       └─ For each Indexa account:
-          ├─ GET /accounts/{n}/portfolio
-          ├─ UPDATE leanfin_accounts.balance_amount (currency EUR)
-          └─ Record balance snapshot (balance_type = 'INDEXA', end-of-day
-             timestamp from the portfolio's own valuation date)
+          ├─ GET /accounts/{n}/performance   (whole series)
+          └─ import_performance, in ONE transaction:
+              ├─ create leanfin_investments (tracked_since = day before the
+              │  earliest valuation; afterwards only ever earlier)
+              ├─ upsert a balance snapshot (balance_type = 'INDEXA') per day
+              ├─ replace the account's 'indexa' rows in
+              │  leanfin_investment_flows (one per day and direction)
+              └─ set balance_amount from the row with the greatest date
+                 (the response is newest-first; weekends repeat Friday)
 ```
+
+Reading the whole series and replacing rather than appending means a missed run
+heals at the next one instead of leaving a stale value or a deposit behind as
+fake gain. Any failure rolls the whole account back. `inflows` and `outflows`
+are the day's amounts, not running totals. `tax_outflows` is **not** turned into
+a flow: it appears with no withdrawal (tax taken inside the account when a fund
+is sold, already part of the value), and whether `outflows` includes it on a
+real taxed withdrawal has not been seen yet, so a withdrawal's tax is recorded
+as 0 until one is checked by hand.
 
 There is no reconciliation step: Indexa reports a valuation, not a running
 balance with transactions to reconcile against.
@@ -673,6 +699,26 @@ Indexa accounts have balance snapshots but no transactions, so
 `get_balance_series` routes every non-bank account type through the
 snapshot-with-gap-filling path. The bank path reconstructs balances by walking
 transactions backwards from a snapshot and would yield nothing here.
+
+## Invest tab
+
+`services::invest` is a pure engine over plain slices (values, flows, dividends)
+plus an async loader. For a window `(a, b]`: savings = change in (bank +
+tracked-investment values); an account's gain = change in value − Σ flows;
+earnings − costs = bank change + Σ flows + tax withheld (the residual). Flows are
+money crossing an investment account's boundary and live in
+`leanfin_investment_flows`; `leanfin_investments` is the opt-in and holds each
+account's `tracked_since` baseline. The year ends at the *cut date* (the oldest
+latest-snapshot date among non-archived bank, Indexa and tracked manual
+accounts); the engine never filters on `archived`, so a closed year does not
+change when an account is archived. To keep that honest, archiving a bank account
+that holds money records a final balance through a confirmation (an upsert, not
+delete-and-insert), and a tracked investment account holding a value cannot be
+archived. Deposit rules (`leanfin_investment_rules`) only ever *suggest* a flow;
+nothing is written until confirm. Dividends (`leanfin_investment_dividends`) are
+typed on the Update value form of a tracked manual account and shown apart from
+price change. Gains are pre-tax and unrealised. Design and decisions:
+[ideas-07-leanfin-investments.md](ideas-07-leanfin-investments.md).
 
 ## Deployment
 
