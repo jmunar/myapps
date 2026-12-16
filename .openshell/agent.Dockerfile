@@ -16,7 +16,7 @@ ARG NODE_MAJOR=22
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git gh jq make pkg-config sqlite3 libssl-dev ripgrep strace procps unzip \
+      ca-certificates curl git gh jq make pkg-config python3-yaml sqlite3 libssl-dev ripgrep strace procps unzip \
  && curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/*
