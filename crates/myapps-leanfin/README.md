@@ -16,6 +16,9 @@ balance evolution charts, and spending breakdowns.
   <img src="../../docs/screenshots/leanfin-labels.png" width="270" alt="Labels" />
   <img src="../../docs/screenshots/leanfin-transaction-details.png" width="270" alt="Transaction details" />
 </p>
+<p align="center">
+  <img src="../../docs/screenshots/leanfin-invest.png" width="270" alt="Invest" />
+</p>
 
 ## Features
 

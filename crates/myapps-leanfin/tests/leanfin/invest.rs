@@ -1580,3 +1580,10 @@ async fn rules_match_accented_text_in_any_case() {
     let page = app.server.get("/leanfin/invest/data").await.text();
     assert!(page.contains("APORTACIÓN MENSUAL"), "{page}");
 }
+
+#[tokio::test]
+async fn the_demo_seed_shows_up_on_the_invest_tab() {
+    let (app, _) = app().await;
+    let page = app.server.get("/leanfin/invest/data").await.text();
+    assert!(page.contains("monthly contribution"), "{page}");
+}

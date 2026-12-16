@@ -97,6 +97,15 @@ RUN export HOME=/root \
 ENV DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
+# Chromium and its system libraries for `make screenshots`, baked in so a fresh
+# sandbox needs no download. The version must equal PLAYWRIGHT_VERSION in
+# scripts/take-screenshots.sh, or Playwright looks for a different browser build.
+ARG PLAYWRIGHT_VERSION=1.66.0
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+RUN npx --yes "playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium \
+ && chmod -R a+rX /opt/playwright \
+ && rm -rf /var/lib/apt/lists/* /root/.npm
+
 RUN mkdir -p /sandbox /home/sandbox/.cargo \
  && chown -R sandbox:sandbox /sandbox /home/sandbox
 
